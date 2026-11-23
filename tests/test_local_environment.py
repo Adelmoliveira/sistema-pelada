@@ -32,6 +32,7 @@ class LocalEnvironmentIsolationTest(unittest.TestCase):
                 "VAPID_PRIVATE_KEY": "inherited-key",
                 "CRON_SECRET": "inherited-secret",
                 "VERCEL_OIDC_TOKEN": "inherited-token",
+                "PAYMENT_CREDENTIALS_ENCRYPTION_KEY": "inherited-key",
             }
             loaded = []
 
@@ -55,6 +56,7 @@ class LocalEnvironmentIsolationTest(unittest.TestCase):
                 "VAPID_PRIVATE_KEY",
                 "CRON_SECRET",
                 "VERCEL_OIDC_TOKEN",
+                "PAYMENT_CREDENTIALS_ENCRYPTION_KEY",
             ):
                 self.assertNotIn(key, environ)
 

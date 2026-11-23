@@ -18,6 +18,69 @@ CREATE TABLE IF NOT EXISTS users (
     active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS payment_provider_accounts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    provider TEXT NOT NULL CHECK(provider IN ('mercadopago')),
+    display_name TEXT NOT NULL CHECK(length(trim(display_name)) > 0),
+    provider_user_id TEXT,
+    provider_email_masked TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'validating'
+        CHECK(status IN ('validating','validated','active','historical','validation_failed','disabled')),
+    credential_source TEXT NOT NULL DEFAULT 'encrypted_database'
+        CHECK(credential_source IN ('encrypted_database','legacy_environment')),
+    identity_verified_at TEXT,
+    webhook_verified_at TEXT,
+    operational_tested_at TEXT,
+    activated_at TEXT,
+    deactivated_at TEXT,
+    created_by INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    validated_by INTEGER REFERENCES users(id) ON DELETE RESTRICT,
+    activated_by INTEGER REFERENCES users(id) ON DELETE RESTRICT,
+    deactivated_by INTEGER REFERENCES users(id) ON DELETE RESTRICT,
+    last_validation_error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_payment_provider_accounts_active
+    ON payment_provider_accounts(provider) WHERE status='active';
+CREATE INDEX IF NOT EXISTS idx_payment_provider_accounts_status
+    ON payment_provider_accounts(provider,status,created_at);
+CREATE TABLE IF NOT EXISTS payment_provider_credentials (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id INTEGER NOT NULL REFERENCES payment_provider_accounts(id) ON DELETE RESTRICT,
+    version INTEGER NOT NULL CHECK(version > 0),
+    access_token_ciphertext BYTEA NOT NULL CHECK(length(access_token_ciphertext) > 16),
+    access_token_nonce BYTEA NOT NULL CHECK(length(access_token_nonce) = 12),
+    webhook_secret_ciphertext BYTEA NOT NULL CHECK(length(webhook_secret_ciphertext) > 16),
+    webhook_secret_nonce BYTEA NOT NULL CHECK(length(webhook_secret_nonce) = 12),
+    algorithm TEXT NOT NULL DEFAULT 'AES-256-GCM' CHECK(algorithm='AES-256-GCM'),
+    encryption_key_id TEXT NOT NULL CHECK(length(trim(encryption_key_id)) > 0),
+    created_by INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    retired_at TEXT,
+    UNIQUE(account_id,version)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_payment_provider_credentials_current
+    ON payment_provider_credentials(account_id) WHERE retired_at IS NULL;
+CREATE TABLE IF NOT EXISTS payment_provider_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id INTEGER REFERENCES payment_provider_accounts(id) ON DELETE RESTRICT,
+    provider TEXT NOT NULL CHECK(provider IN ('mercadopago')),
+    action TEXT NOT NULL CHECK(action IN (
+        'create','validate','validation_failed','activate','deactivate',
+        'change_attempt','credential_rotate','webhook_verify','operational_test'
+    )),
+    success INTEGER NOT NULL CHECK(success IN (0,1)),
+    actor_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    request_id TEXT NOT NULL DEFAULT '',
+    source_ip TEXT NOT NULL DEFAULT '',
+    details_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_payment_provider_audit_account
+    ON payment_provider_audit(account_id,created_at,id);
+CREATE INDEX IF NOT EXISTS idx_payment_provider_audit_actor
+    ON payment_provider_audit(actor_user_id,created_at,id);
 CREATE TABLE IF NOT EXISTS password_reset_tokens (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -149,6 +212,7 @@ CREATE TABLE IF NOT EXISTS sales (
     mercadopago_payment_id TEXT,
     external_reference TEXT,
     idempotency_key TEXT,
+    provider_account_id INTEGER REFERENCES payment_provider_accounts(id) ON DELETE RESTRICT,
     paid_at TEXT,
     ready_for_delivery INTEGER NOT NULL DEFAULT 0,
     delivered_at TEXT,
@@ -197,6 +261,7 @@ CREATE TABLE IF NOT EXISTS sports_installment_payment_attempts (
     mercado_pago_payment_id TEXT UNIQUE,
     external_reference TEXT NOT NULL UNIQUE,
     idempotency_key TEXT NOT NULL UNIQUE,
+    provider_account_id INTEGER REFERENCES payment_provider_accounts(id) ON DELETE RESTRICT,
     qr_code TEXT,
     qr_code_base64 TEXT,
     ticket_url TEXT,
@@ -244,6 +309,7 @@ CREATE TABLE IF NOT EXISTS bar_credit_topups (
     mercadopago_payment_id TEXT,
     external_reference TEXT UNIQUE,
     idempotency_key TEXT,
+    provider_account_id INTEGER REFERENCES payment_provider_accounts(id) ON DELETE RESTRICT,
     paid_at TEXT,
     refunded_at TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -1481,6 +1547,44 @@ def migrate_sale_delivery_operations(connection):
     connection.commit()
 
 
+def ensure_payment_provider_schema_sqlite(connection):
+    """Add optional provider links to SQLite tables created before this feature.
+
+    Some test fixtures install the installment tables from their versioned
+    PostgreSQL migrations after the base schema. Calling this helper again is
+    safe and gives those fixtures the same nullable association as production.
+    Existing rows deliberately remain NULL and continue to represent legacy
+    environment credentials.
+    """
+    tables = {
+        row[0]
+        for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()
+    }
+    targets = (
+        "sales",
+        "bar_credit_topups",
+        "bar_installment_payment_attempts",
+        "sports_installment_payment_attempts",
+    )
+    for table in targets:
+        if table not in tables:
+            continue
+        columns = {
+            row[1] for row in connection.execute(f"PRAGMA table_info({table})")
+        }
+        if "provider_account_id" not in columns:
+            connection.execute(
+                f"ALTER TABLE {table} ADD COLUMN provider_account_id INTEGER "
+                "REFERENCES payment_provider_accounts(id) ON DELETE RESTRICT"
+            )
+        connection.execute(
+            f"CREATE INDEX IF NOT EXISTS idx_{table}_provider_account "
+            f"ON {table}(provider_account_id)"
+        )
+
+
 def init_sqlite(wrapper):
     conn = wrapper.conn
     migrate_user_roles(conn)
@@ -1974,7 +2078,9 @@ def init_sqlite(wrapper):
         conn.commit()
         conn.execute("PRAGMA legacy_alter_table=OFF")
         conn.execute("PRAGMA foreign_keys=ON")
+    ensure_payment_provider_schema_sqlite(conn)
     conn.commit()
+
 
 def init_postgres(wrapper):
     """Legacy monolithic bootstrap; prefer versioned Supabase migrations."""

@@ -6,3 +6,4 @@ Flask-WTF==1.2.1
 python-dotenv==1.0.0
 reportlab==5.0.0
 pywebpush==2.0.3
+cryptography==50.0.0

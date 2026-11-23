@@ -50,6 +50,12 @@ app.config.update(
     MERCADOPAGO_ACCESS_TOKEN=os.environ.get("MERCADOPAGO_ACCESS_TOKEN"),
     MERCADOPAGO_POS_ID=os.environ.get("MERCADOPAGO_POS_ID"),
     MERCADOPAGO_WEBHOOK_SECRET=os.environ.get("MERCADOPAGO_WEBHOOK_SECRET"),
+    MERCADOPAGO_ACCOUNT_MANAGEMENT_ENABLED=os.environ.get(
+        "MERCADOPAGO_ACCOUNT_MANAGEMENT_ENABLED", "false"
+    ).strip().lower() in {"1", "true", "yes", "on"},
+    PAYMENT_CREDENTIALS_ENCRYPTION_KEY=os.environ.get(
+        "PAYMENT_CREDENTIALS_ENCRYPTION_KEY"
+    ),
     GMAIL_SMTP_USER=os.environ.get("GMAIL_SMTP_USER"),
     GMAIL_APP_PASSWORD=os.environ.get("GMAIL_APP_PASSWORD"),
     CRON_SECRET=os.environ.get("CRON_SECRET"),
