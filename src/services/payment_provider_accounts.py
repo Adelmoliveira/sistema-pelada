@@ -1,0 +1,540 @@
+"""Account and credential resolution for payment providers.
+
+This module does not create payments.  It centralizes which Mercado Pago
+account a caller must use and deliberately fails closed once a managed account
+is active.
+"""
+
+import json
+import os
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+
+from src.services.payment_provider_crypto import (
+    CredentialEncryptionError,
+    EncryptedSecret,
+    PaymentCredentialCipher,
+)
+
+
+PROVIDER = "mercadopago"
+LEGACY_ACCESS_TOKEN = "MERCADOPAGO_ACCESS_TOKEN"
+LEGACY_WEBHOOK_SECRET = "MERCADOPAGO_WEBHOOK_SECRET"
+
+
+class PaymentProviderAccountError(RuntimeError):
+    """Base error that never includes credential material."""
+
+
+class PaymentProviderConfigurationError(PaymentProviderAccountError):
+    """Raised when the selected account cannot be used safely."""
+
+
+class PaymentProviderAccountStateError(PaymentProviderAccountError):
+    """Raised when an administrative state transition is invalid."""
+
+
+@dataclass(frozen=True)
+class ResolvedPaymentProvider:
+    provider: str
+    account_id: int | None
+    credential_version: int | None
+    access_token: str = field(repr=False)
+    webhook_secret: str | None = field(repr=False)
+    source: str
+
+    @property
+    def is_legacy(self):
+        return self.source == "legacy_environment"
+
+
+def _row_value(row, key):
+    try:
+        return row[key]
+    except (KeyError, TypeError):
+        return getattr(row, key)
+
+
+def _bytes(value):
+    return bytes(value) if isinstance(value, memoryview) else value
+
+
+class PaymentProviderAccountService:
+    """Resolve credentials and perform audited account state transitions."""
+
+    def __init__(self, db, *, feature_enabled=False, environ=None):
+        self.db = db
+        self.feature_enabled = feature_enabled is True
+        self.environ = os.environ if environ is None else environ
+
+    def resolve_for_new_charge(self):
+        """Resolve the only account allowed to receive a new charge."""
+        row = self.db.execute(
+            """SELECT * FROM payment_provider_accounts
+               WHERE provider=? AND status='active'""",
+            (PROVIDER,),
+        ).fetchone()
+        if row is None:
+            return self._legacy_credentials()
+        if not self.feature_enabled:
+            raise PaymentProviderConfigurationError(
+                "Existe uma conta gerenciada ativa, mas a funcionalidade está desabilitada."
+            )
+        return self._managed_credentials(row)
+
+    def resolve_for_existing_charge(self, provider_account_id):
+        """Resolve the immutable receiver association of an existing charge."""
+        if provider_account_id is None:
+            return self._legacy_credentials()
+        row = self.db.execute(
+            "SELECT * FROM payment_provider_accounts WHERE id=? AND provider=?",
+            (provider_account_id, PROVIDER),
+        ).fetchone()
+        if row is None:
+            raise PaymentProviderConfigurationError(
+                "A conta recebedora vinculada à cobrança não existe."
+            )
+        return self._managed_credentials(row)
+
+    def create_account(
+        self,
+        *,
+        display_name,
+        access_token,
+        webhook_secret,
+        actor_user_id,
+        request_id="",
+        source_ip="",
+    ):
+        """Create a validating account and its first encrypted credential."""
+        self._require_enabled()
+        name = str(display_name or "").strip()
+        if not name:
+            raise PaymentProviderAccountStateError("Nome da conta obrigatório.")
+        cipher = self._cipher()
+        with self._transaction():
+            cursor = self.db.execute(
+                """INSERT INTO payment_provider_accounts
+                   (provider,display_name,status,credential_source,created_by)
+                   VALUES(?,?,'validating','encrypted_database',?)""",
+                (PROVIDER, name, actor_user_id),
+            )
+            account_id = cursor.lastrowid
+            try:
+                token = cipher.encrypt(
+                    access_token,
+                    provider=PROVIDER,
+                    account_id=account_id,
+                    credential_version=1,
+                    secret_kind="access_token",
+                )
+                webhook = cipher.encrypt(
+                    webhook_secret,
+                    provider=PROVIDER,
+                    account_id=account_id,
+                    credential_version=1,
+                    secret_kind="webhook_secret",
+                )
+            except CredentialEncryptionError as exc:
+                raise PaymentProviderConfigurationError(
+                    "As credenciais fornecidas não puderam ser protegidas."
+                ) from exc
+            self.db.execute(
+                """INSERT INTO payment_provider_credentials
+                   (account_id,version,access_token_ciphertext,access_token_nonce,
+                    webhook_secret_ciphertext,webhook_secret_nonce,algorithm,
+                    encryption_key_id,created_by)
+                   VALUES(?,?,?,?,?,?,?,?,?)""",
+                (
+                    account_id,
+                    1,
+                    token.ciphertext,
+                    token.nonce,
+                    webhook.ciphertext,
+                    webhook.nonce,
+                    token.algorithm,
+                    token.key_id,
+                    actor_user_id,
+                ),
+            )
+            self._audit(
+                account_id,
+                "create",
+                True,
+                actor_user_id,
+                request_id=request_id,
+                source_ip=source_ip,
+                details={"credential_version": 1},
+            )
+        return account_id
+
+    def record_identity_validation(
+        self,
+        account_id,
+        *,
+        actor_user_id,
+        success,
+        provider_user_id=None,
+        provider_email_masked="",
+        error_code="",
+        request_id="",
+        source_ip="",
+    ):
+        """Record receiver identity validation without storing secret data."""
+        self._require_enabled()
+        with self._transaction():
+            account = self._locked_account(account_id)
+            if _row_value(account, "status") in {"active", "historical", "disabled"}:
+                raise PaymentProviderAccountStateError(
+                    "O estado atual da conta não permite nova validação."
+                )
+            if success:
+                if not str(provider_user_id or "").strip():
+                    raise PaymentProviderAccountStateError(
+                        "A identidade do recebedor é obrigatória."
+                    )
+                self.db.execute(
+                    """UPDATE payment_provider_accounts
+                       SET provider_user_id=?,provider_email_masked=?,
+                           status='validated',identity_verified_at=CURRENT_TIMESTAMP,
+                           validated_by=?,last_validation_error='',
+                           updated_at=CURRENT_TIMESTAMP WHERE id=?""",
+                    (
+                        str(provider_user_id),
+                        str(provider_email_masked or ""),
+                        actor_user_id,
+                        account_id,
+                    ),
+                )
+                action = "validate"
+            else:
+                # Provider responses may contain request headers or credential
+                # fragments. Persist only a stable, non-sensitive category.
+                safe_error = "identity_validation_failed"
+                self.db.execute(
+                    """UPDATE payment_provider_accounts
+                       SET status='validation_failed',last_validation_error=?,
+                           updated_at=CURRENT_TIMESTAMP WHERE id=?""",
+                    (safe_error, account_id),
+                )
+                action = "validation_failed"
+            self._audit(
+                account_id,
+                action,
+                success,
+                actor_user_id,
+                request_id=request_id,
+                source_ip=source_ip,
+            )
+
+    def record_webhook_verification(
+        self, account_id, *, actor_user_id, success, request_id="", source_ip=""
+    ):
+        self._require_enabled()
+        self._record_readiness(
+            account_id,
+            column="webhook_verified_at",
+            action="webhook_verify",
+            actor_user_id=actor_user_id,
+            success=success,
+            request_id=request_id,
+            source_ip=source_ip,
+        )
+
+    def record_operational_test(
+        self, account_id, *, actor_user_id, success, request_id="", source_ip=""
+    ):
+        self._require_enabled()
+        self._record_readiness(
+            account_id,
+            column="operational_tested_at",
+            action="operational_test",
+            actor_user_id=actor_user_id,
+            success=success,
+            request_id=request_id,
+            source_ip=source_ip,
+        )
+
+    def activate_account(
+        self, account_id, *, actor_user_id, request_id="", source_ip=""
+    ):
+        """Atomically replace the active receiver after all readiness checks."""
+        self._require_enabled()
+        try:
+            self._activate_account(
+                account_id,
+                actor_user_id=actor_user_id,
+                request_id=request_id,
+                source_ip=source_ip,
+            )
+        except PaymentProviderAccountError:
+            self._audit_activation_attempt(
+                account_id,
+                actor_user_id=actor_user_id,
+                request_id=request_id,
+                source_ip=source_ip,
+            )
+            raise
+
+    def _activate_account(
+        self, account_id, *, actor_user_id, request_id="", source_ip=""
+    ):
+        with self._transaction():
+            self._lock_provider()
+            target = self._locked_account(account_id)
+            if _row_value(target, "status") != "validated":
+                raise PaymentProviderAccountStateError(
+                    "Somente uma conta validada pode ser ativada."
+                )
+            required = (
+                "identity_verified_at",
+                "webhook_verified_at",
+                "operational_tested_at",
+            )
+            if any(_row_value(target, field) is None for field in required):
+                raise PaymentProviderAccountStateError(
+                    "A conta ainda não concluiu todas as verificações."
+                )
+            # Decryption is part of activation, so unusable credentials cannot
+            # replace a working receiver.
+            self._managed_credentials(target)
+            active = self.db.execute(
+                """SELECT id FROM payment_provider_accounts
+                   WHERE provider=? AND status='active' AND id<>?""",
+                (PROVIDER, account_id),
+            ).fetchall()
+            for row in active:
+                old_id = _row_value(row, "id")
+                self.db.execute(
+                    """UPDATE payment_provider_accounts
+                       SET status='historical',deactivated_at=CURRENT_TIMESTAMP,
+                           deactivated_by=?,updated_at=CURRENT_TIMESTAMP WHERE id=?""",
+                    (actor_user_id, old_id),
+                )
+                self._audit(
+                    old_id,
+                    "deactivate",
+                    True,
+                    actor_user_id,
+                    request_id=request_id,
+                    source_ip=source_ip,
+                    details={"replaced_by_account_id": account_id},
+                )
+            self.db.execute(
+                """UPDATE payment_provider_accounts
+                   SET status='active',activated_at=CURRENT_TIMESTAMP,
+                       activated_by=?,updated_at=CURRENT_TIMESTAMP WHERE id=?""",
+                (actor_user_id, account_id),
+            )
+            self._audit(
+                account_id,
+                "activate",
+                True,
+                actor_user_id,
+                request_id=request_id,
+                source_ip=source_ip,
+            )
+
+    def _audit_activation_attempt(
+        self, account_id, *, actor_user_id, request_id, source_ip
+    ):
+        with self._transaction():
+            row = self.db.execute(
+                "SELECT id FROM payment_provider_accounts WHERE id=? AND provider=?",
+                (account_id, PROVIDER),
+            ).fetchone()
+            audited_account_id = _row_value(row, "id") if row is not None else None
+            self._audit(
+                audited_account_id,
+                "change_attempt",
+                False,
+                actor_user_id,
+                request_id=request_id,
+                source_ip=source_ip,
+                details={"operation": "activate"},
+            )
+
+    def _legacy_credentials(self):
+        token = self.environ.get(LEGACY_ACCESS_TOKEN)
+        if not isinstance(token, str) or not token:
+            raise PaymentProviderConfigurationError(
+                "A credencial legada do Mercado Pago não está configurada."
+            )
+        webhook = self.environ.get(LEGACY_WEBHOOK_SECRET)
+        return ResolvedPaymentProvider(
+            PROVIDER, None, None, token, webhook or None, "legacy_environment"
+        )
+
+    def _require_enabled(self):
+        if not self.feature_enabled:
+            raise PaymentProviderAccountStateError(
+                "A gestão de contas de pagamento está desabilitada."
+            )
+
+    def _managed_credentials(self, account):
+        account_id = int(_row_value(account, "id"))
+        credential = self.db.execute(
+            """SELECT * FROM payment_provider_credentials
+               WHERE account_id=? AND retired_at IS NULL""",
+            (account_id,),
+        ).fetchone()
+        if credential is None:
+            raise PaymentProviderConfigurationError(
+                "A conta recebedora selecionada não possui credencial utilizável."
+            )
+        try:
+            cipher = self._cipher()
+            version = int(_row_value(credential, "version"))
+            common = {
+                "provider": PROVIDER,
+                "account_id": account_id,
+                "credential_version": version,
+            }
+            token = cipher.decrypt(
+                EncryptedSecret(
+                    _bytes(_row_value(credential, "access_token_ciphertext")),
+                    _bytes(_row_value(credential, "access_token_nonce")),
+                    _row_value(credential, "algorithm"),
+                    _row_value(credential, "encryption_key_id"),
+                ),
+                secret_kind="access_token",
+                **common,
+            )
+            webhook = cipher.decrypt(
+                EncryptedSecret(
+                    _bytes(_row_value(credential, "webhook_secret_ciphertext")),
+                    _bytes(_row_value(credential, "webhook_secret_nonce")),
+                    _row_value(credential, "algorithm"),
+                    _row_value(credential, "encryption_key_id"),
+                ),
+                secret_kind="webhook_secret",
+                **common,
+            )
+        except (CredentialEncryptionError, TypeError, ValueError) as exc:
+            raise PaymentProviderConfigurationError(
+                "A credencial da conta recebedora não pôde ser validada."
+            ) from exc
+        return ResolvedPaymentProvider(
+            PROVIDER, account_id, version, token, webhook, "managed_account"
+        )
+
+    def _cipher(self):
+        try:
+            return PaymentCredentialCipher.from_environment(self.environ)
+        except CredentialEncryptionError as exc:
+            raise PaymentProviderConfigurationError(
+                "A chave dedicada das credenciais de pagamento não está disponível."
+            ) from exc
+
+    def _record_readiness(
+        self,
+        account_id,
+        *,
+        column,
+        action,
+        actor_user_id,
+        success,
+        request_id,
+        source_ip,
+    ):
+        with self._transaction():
+            account = self._locked_account(account_id)
+            if _row_value(account, "status") != "validated":
+                raise PaymentProviderAccountStateError(
+                    "A conta precisa estar validada."
+                )
+            value = "CURRENT_TIMESTAMP" if success else "NULL"
+            self.db.execute(
+                f"UPDATE payment_provider_accounts SET {column}={value}, "
+                "updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                (account_id,),
+            )
+            self._audit(
+                account_id,
+                action,
+                success,
+                actor_user_id,
+                request_id=request_id,
+                source_ip=source_ip,
+            )
+
+    def _locked_account(self, account_id):
+        suffix = " FOR UPDATE" if self.db.is_postgres else ""
+        row = self.db.execute(
+            "SELECT * FROM payment_provider_accounts WHERE id=? AND provider=?" + suffix,
+            (account_id, PROVIDER),
+        ).fetchone()
+        if row is None:
+            raise PaymentProviderAccountStateError("Conta recebedora inexistente.")
+        return row
+
+    def _lock_provider(self):
+        if self.db.is_postgres:
+            self.db.execute(
+                "SELECT pg_advisory_xact_lock(hashtext(?))",
+                (f"payment-provider:{PROVIDER}",),
+            )
+
+    def _audit(
+        self,
+        account_id,
+        action,
+        success,
+        actor_user_id,
+        *,
+        request_id="",
+        source_ip="",
+        details=None,
+    ):
+        self.db.execute(
+            """INSERT INTO payment_provider_audit
+               (account_id,provider,action,success,actor_user_id,request_id,
+                source_ip,details_json) VALUES(?,?,?,?,?,?,?,?)""",
+            (
+                account_id,
+                PROVIDER,
+                action,
+                bool(success),
+                actor_user_id,
+                str(request_id or "")[:200],
+                str(source_ip or "")[:80],
+                json.dumps(details or {}, separators=(",", ":"), sort_keys=True),
+            ),
+        )
+
+    @contextmanager
+    def _transaction(self):
+        nested = self._connection_in_transaction()
+        savepoint = "payment_provider_accounts_service"
+        if nested:
+            self.db.execute(f"SAVEPOINT {savepoint}")
+        elif self.db.is_postgres:
+            self.db.execute("BEGIN")
+        else:
+            self.db.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except Exception:
+            if nested:
+                self.db.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                self.db.execute(f"RELEASE SAVEPOINT {savepoint}")
+            else:
+                self.db.rollback()
+            raise
+        else:
+            if nested:
+                self.db.execute(f"RELEASE SAVEPOINT {savepoint}")
+            else:
+                self.db.commit()
+
+    def _connection_in_transaction(self):
+        sqlite_state = getattr(self.db.conn, "in_transaction", None)
+        if sqlite_state is not None:
+            return bool(sqlite_state)
+        status_getter = getattr(self.db.conn, "get_transaction_status", None)
+        if status_getter is not None:
+            # psycopg2 TRANSACTION_STATUS_IDLE is zero.
+            return int(status_getter()) != 0
+        info = getattr(self.db.conn, "info", None)
+        status = getattr(info, "transaction_status", 0)
+        return int(status) != 0
