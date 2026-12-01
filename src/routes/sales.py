@@ -17,9 +17,14 @@ from src.utils import alphabetical_key, money, datetime_iso, brdate, local_today
 from src.services.pix import pix_payload, generate_qrcode_base64
 from src.services.mercadopago import (
     MercadoPagoError,
+    MercadoPagoConnectionError,
     create_pix_order,
     get_order,
     validate_webhook_signature,
+)
+from src.services.payment_provider_accounts import (
+    PaymentProviderAccountError,
+    PaymentProviderAccountService,
 )
 from src.services.stock_alerts import notify_low_stock
 from src.services.bar_credits import (
@@ -143,6 +148,61 @@ def mercadopago_enabled():
 def order_payment_id(order):
     payments = (order.get("transactions") or {}).get("payments") or []
     return str(payments[0].get("id")) if payments and payments[0].get("id") else None
+
+
+def _payment_provider_accounts(db):
+    return PaymentProviderAccountService.from_config(db, current_app.config)
+
+
+def _pix_order_qr(order):
+    payments = (order.get("transactions") or {}).get("payments") or []
+    method = (payments[0].get("payment_method") or {}) if payments else {}
+    return method.get("qr_code")
+
+
+def _sale_pix_response(sale_id, order, amount_cents):
+    qr_data = _pix_order_qr(order)
+    if not order.get("id") or not qr_data:
+        raise MercadoPagoError("O Mercado Pago não retornou o QR Code Pix.")
+    return jsonify(
+        sale_id=sale_id,
+        order_id=order["id"],
+        payload=qr_data,
+        image=f"data:image/png;base64,{generate_qrcode_base64(qr_data)}",
+        amount=money(amount_cents),
+        status="pending",
+        status_url=url_for("sales.mercadopago_order_status", sale_id=sale_id),
+    )
+
+
+def _recover_sale_pix(db, sale, amount_cents, payer_email):
+    resolved = _payment_provider_accounts(db).resolve_for_existing_charge(
+        sale["provider_account_id"]
+    )
+    if sale["mercadopago_order_id"]:
+        order = get_order(resolved.access_token, sale["mercadopago_order_id"])
+    else:
+        order = create_pix_order(
+            resolved.access_token,
+            sale["external_reference"],
+            amount_cents,
+            sale["idempotency_key"],
+            payer_email,
+        )
+    if order.get("external_reference") not in (None, sale["external_reference"]):
+        raise MercadoPagoError("A cobrança recuperada não corresponde à venda.")
+    qr_data = _pix_order_qr(order)
+    if not order.get("id") or not qr_data:
+        raise MercadoPagoError("O Mercado Pago não retornou o QR Code Pix.")
+    with db:
+        db.execute(
+            """UPDATE sales SET mercadopago_order_id=COALESCE(mercadopago_order_id,?),
+               mercadopago_payment_id=COALESCE(mercadopago_payment_id,?),
+               payment_status=CASE WHEN payment_status='creating' THEN 'pending' ELSE payment_status END
+               WHERE id=?""",
+            (order["id"], order_payment_id(order), sale["id"]),
+        )
+    return _sale_pix_response(sale["id"], order, amount_cents)
 
 def restore_reserved_stock(db, sale_id):
     if bar_withdrawal_allowed(db, sale_id) or installment_withdrawal_allowed(db, sale_id):
@@ -2610,10 +2670,6 @@ def mercadopago_create_order():
     sports_mode = body.get("department") == "sports" or any(
             item.get("department") == "sports" or item.get("variant_id")
             for item in body.get("items") or [])
-    access_token, _ = mercadopago_config()
-    if not access_token:
-        return jsonify(error="A integração com Mercado Pago ainda não foi configurada."), 503
-
     try:
         event_id = int(body.get("event_id") or 0) or None
         guest_name = str(body.get("guest_name") or "").strip()
@@ -2717,8 +2773,46 @@ def mercadopago_create_order():
     credit_amount = min(available_credit_balance(db, player_id), total_cents) if use_bar_credit else 0
     external_cents = total_cents - credit_amount
     full_credit = credit_amount == total_cents and credit_amount > 0
+    idempotency_key = str(
+        request.headers.get("Idempotency-Key")
+        or body.get("idempotency_key")
+        or uuid.uuid4()
+    ).strip()[:120]
+    existing = db.execute(
+        """SELECT * FROM sales WHERE idempotency_key=?
+           AND ((player_id=? AND ? IS NOT NULL) OR
+                (event_id=? AND ? IS NOT NULL AND guest_name=?))
+           ORDER BY id DESC LIMIT 1""",
+        (idempotency_key, player_id, player_id, event_id, event_id, guest_name),
+    ).fetchone()
+    if existing:
+        if int(existing["total_cents"]) != int(total_cents):
+            return jsonify(error="A chave idempotente pertence a outra venda."), 409
+        if existing["payment_status"] == "approved":
+            return jsonify(
+                sale_id=existing["id"], status="approved", paid=True,
+                status_url=url_for("sales.receipt", sale_id=existing["id"]),
+            ), 200
+        if existing["payment_status"] not in {"creating", "pending"}:
+            return jsonify(error="Esta tentativa de venda já foi encerrada."), 409
+        pix_part = db.execute(
+            "SELECT amount_cents FROM sale_payment_parts WHERE sale_id=? AND method='Pix'",
+            (existing["id"],),
+        ).fetchone()
+        recovery_amount = (
+            int(pix_part["amount_cents"])
+            if pix_part is not None
+            else int(existing["total_cents"])
+        )
+        try:
+            return _recover_sale_pix(db, existing, recovery_amount, payer_email), 200
+        except (MercadoPagoError, PaymentProviderAccountError):
+            return jsonify(
+                error="Não foi possível recuperar a cobrança existente.",
+                sale_id=existing["id"],
+                status_url=url_for("sales.mercadopago_order_status", sale_id=existing["id"]),
+            ), 502
     external_reference = f"evento_{uuid.uuid4().hex}" if event_id else f"pelada_{uuid.uuid4().hex}"
-    idempotency_key = str(uuid.uuid4())
     try:
         with db:
             sale_cursor = db.execute(
@@ -2806,7 +2900,8 @@ def mercadopago_create_order():
         ), 201
 
     try:
-        order = create_pix_order(access_token, external_reference, external_cents, idempotency_key, payer_email)
+        resolved = _payment_provider_accounts(db).bind_new_charge("sale", sale_id)
+        order = create_pix_order(resolved.access_token, external_reference, external_cents, idempotency_key, payer_email)
         order_id = order.get("id")
         payments = (order.get("transactions") or {}).get("payments") or []
         payment_method = (payments[0].get("payment_method") or {}) if payments else {}
@@ -2825,16 +2920,13 @@ def mercadopago_create_order():
                 )
         if not sports_mode:
             notify_low_stock(db, requested.keys())
-        encoded_image = generate_qrcode_base64(qr_data)
+        return _sale_pix_response(sale_id, order, external_cents), 201
+    except MercadoPagoConnectionError:
         return jsonify(
+            error="A criação ficou pendente. Tente novamente para recuperar a mesma cobrança.",
             sale_id=sale_id,
-            order_id=order_id,
-            payload=qr_data,
-            image=f"data:image/png;base64,{encoded_image}",
-            amount=money(external_cents),
-            status="pending",
             status_url=url_for("sales.mercadopago_order_status", sale_id=sale_id),
-        ), 201
+        ), 502
     except Exception as exc:
         current_app.logger.error(f"Erro ao criar order Mercado Pago: {exc}")
         with db:
@@ -2856,18 +2948,22 @@ def mercadopago_create_order():
 def mercadopago_order_status(sale_id):
     if not require_pix_access_token():
         return jsonify(error="A autorização do Pix expirou. Recarregue a página."), 401
-    access_token, _ = mercadopago_config()
     db = get_db()
     sale = db.execute("SELECT * FROM sales WHERE id=? AND payment_method='Pix'", (sale_id,)).fetchone()
     if not sale:
         return jsonify(error="Cobrança não encontrada."), 404
     if has_bar_plan(db, sale_id):
         return jsonify(error='Consulte o pagamento pela parcela do Pix em 2x.'), 409
-    if sale["payment_status"] == "pending" and sale["mercadopago_order_id"] and access_token:
+    if sale["payment_status"] == "pending" and sale["mercadopago_order_id"]:
         try:
-            order = get_order(access_token, sale["mercadopago_order_id"])
+            resolved = _payment_provider_accounts(db).resolve_for_existing_charge(
+                sale["provider_account_id"]
+            )
+            order = get_order(resolved.access_token, sale["mercadopago_order_id"])
             apply_mercadopago_status(db, sale, order)
             sale = db.execute("SELECT * FROM sales WHERE id=?", (sale_id,)).fetchone()
+        except PaymentProviderAccountError:
+            return jsonify(error="A conta recebedora da cobrança está indisponível."), 503
         except MercadoPagoError as exc:
             current_app.logger.warning(f"Falha ao consultar order {sale['mercadopago_order_id']}: {exc}")
     return jsonify(status=sale["payment_status"], paid=bool(sale["paid"]), sale_id=sale_id)

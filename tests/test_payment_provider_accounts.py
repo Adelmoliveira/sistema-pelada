@@ -95,6 +95,51 @@ class PaymentProviderAccountServiceTests(unittest.TestCase):
         self.assertNotIn("token-Conta nova", repr(resolved))
         self.assertNotIn("webhook-Conta nova", repr(resolved))
 
+    def test_new_sale_and_topup_are_bound_before_provider_io(self):
+        player_id = self.db.execute(
+            "INSERT INTO players(name,email) VALUES('Pagador','payer@example.com')"
+        ).lastrowid
+        sale_id = self.db.execute(
+            """INSERT INTO sales(player_id,payment_method,total_cents,paid,payment_status)
+               VALUES(?,'Pix',300,0,'creating')""",
+            (player_id,),
+        ).lastrowid
+        topup_id = self.db.execute(
+            """INSERT INTO bar_credit_topups(player_id,amount_cents,payment_status)
+               VALUES(?,1000,'creating')""",
+            (player_id,),
+        ).lastrowid
+        account_id = self.ready_account()
+        self.service.activate_account(account_id, actor_user_id=self.actor_id)
+
+        sale_provider = self.service.bind_new_charge("sale", sale_id)
+        topup_provider = self.service.bind_new_charge("credit_topup", topup_id)
+
+        self.assertEqual((sale_provider.account_id, topup_provider.account_id), (account_id, account_id))
+        self.assertEqual(
+            self.db.execute("SELECT provider_account_id FROM sales WHERE id=?", (sale_id,)).fetchone()[0],
+            account_id,
+        )
+        self.assertEqual(
+            self.db.execute("SELECT provider_account_id FROM bar_credit_topups WHERE id=?", (topup_id,)).fetchone()[0],
+            account_id,
+        )
+
+    def test_legacy_binding_preserves_null_association(self):
+        player_id = self.db.execute(
+            "INSERT INTO players(name,email) VALUES('Legado','legacy@example.com')"
+        ).lastrowid
+        sale_id = self.db.execute(
+            """INSERT INTO sales(player_id,payment_method,total_cents,paid,payment_status)
+               VALUES(?,'Pix',300,0,'creating')""",
+            (player_id,),
+        ).lastrowid
+        resolved = self.service.bind_new_charge("sale", sale_id)
+        self.assertTrue(resolved.is_legacy)
+        self.assertIsNone(
+            self.db.execute("SELECT provider_account_id FROM sales WHERE id=?", (sale_id,)).fetchone()[0]
+        )
+
     def test_disabled_feature_with_active_account_fails_instead_of_using_legacy(self):
         account_id = self.ready_account()
         self.service.activate_account(account_id, actor_user_id=self.actor_id)
@@ -326,6 +371,89 @@ class PaymentProviderAccountConcurrencyTests(unittest.TestCase):
                 self.assertEqual(errors, [])
                 self.assertEqual(active, 1)
                 self.assertEqual(historical, 1)
+            finally:
+                verify.close()
+
+    def test_charge_binding_is_consistent_with_concurrent_activation(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            path = str(Path(tempdir) / "binding.db")
+            setup = connect_sqlite(path)
+            setup.conn.executescript(SCHEMA)
+            actor_id = setup.execute(
+                "INSERT INTO users(username,name,password_hash,role) VALUES('binder','Binder','x','manager')"
+            ).lastrowid
+            player_id = setup.execute(
+                "INSERT INTO players(name,email) VALUES('Pagador','payer@example.com')"
+            ).lastrowid
+            sale_id = setup.execute(
+                """INSERT INTO sales(player_id,payment_method,total_cents,paid,payment_status)
+                   VALUES(?,'Pix',300,0,'creating')""", (player_id,)
+            ).lastrowid
+            setup.commit()
+            environ = {
+                "PAYMENT_CREDENTIALS_ENCRYPTION_KEY": generate_key(),
+                "MERCADOPAGO_ACCESS_TOKEN": "legacy",
+            }
+            service = PaymentProviderAccountService(setup, feature_enabled=True, environ=environ)
+            accounts = []
+            for number in (1, 2):
+                account_id = service.create_account(
+                    display_name=f"Conta {number}", access_token=f"token-{number}",
+                    webhook_secret=f"webhook-{number}", actor_user_id=actor_id,
+                )
+                service.record_identity_validation(
+                    account_id, actor_user_id=actor_id, success=True,
+                    provider_user_id=f"provider-{number}",
+                )
+                service.record_webhook_verification(account_id, actor_user_id=actor_id, success=True)
+                service.record_operational_test(account_id, actor_user_id=actor_id, success=True)
+                accounts.append(account_id)
+            service.activate_account(accounts[0], actor_user_id=actor_id)
+            setup.close()
+            barrier = threading.Barrier(2)
+            errors = []
+
+            def activate():
+                db = connect_sqlite(path)
+                try:
+                    barrier.wait()
+                    PaymentProviderAccountService(db, feature_enabled=True, environ=environ).activate_account(
+                        accounts[1], actor_user_id=actor_id
+                    )
+                except Exception as exc:
+                    errors.append(type(exc).__name__)
+                finally:
+                    db.close()
+
+            def bind():
+                db = connect_sqlite(path)
+                try:
+                    barrier.wait()
+                    PaymentProviderAccountService(db, feature_enabled=True, environ=environ).bind_new_charge(
+                        "sale", sale_id
+                    )
+                except Exception as exc:
+                    errors.append(type(exc).__name__)
+                finally:
+                    db.close()
+
+            threads = [threading.Thread(target=activate), threading.Thread(target=bind)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=10)
+
+            verify = connect_sqlite(path)
+            try:
+                bound = verify.execute(
+                    "SELECT provider_account_id FROM sales WHERE id=?", (sale_id,)
+                ).fetchone()[0]
+                self.assertEqual(errors, [])
+                self.assertIn(bound, accounts)
+                resolved = PaymentProviderAccountService(
+                    verify, feature_enabled=True, environ=environ
+                ).resolve_for_existing_charge(bound)
+                self.assertEqual(resolved.account_id, bound)
             finally:
                 verify.close()
 

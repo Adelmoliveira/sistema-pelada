@@ -12,6 +12,12 @@ class MercadoPagoError(RuntimeError):
     pass
 
 
+class MercadoPagoConnectionError(MercadoPagoError):
+    """The provider outcome is unknown and requires idempotent recovery."""
+
+    pass
+
+
 def _request(method, path, access_token, payload=None, idempotency_key=None):
     headers = {
         "Authorization": f"Bearer {access_token}",
@@ -33,7 +39,7 @@ def _request(method, path, access_token, payload=None, idempotency_key=None):
             message = f"HTTP {exc.code}"
         raise MercadoPagoError(f"Mercado Pago recusou a solicitação: {message}") from exc
     except (URLError, TimeoutError) as exc:
-        raise MercadoPagoError("Não foi possível conectar ao Mercado Pago.") from exc
+        raise MercadoPagoConnectionError("Não foi possível conectar ao Mercado Pago.") from exc
 
 
 def create_pix_order(access_token, external_reference, amount_cents, idempotency_key, payer_email):

@@ -67,6 +67,22 @@ class PaymentProviderAccountService:
         self.feature_enabled = feature_enabled is True
         self.environ = os.environ if environ is None else environ
 
+    @classmethod
+    def from_config(cls, db, config):
+        """Build a resolver from application config without Flask secrets."""
+        keys = (
+            LEGACY_ACCESS_TOKEN,
+            LEGACY_WEBHOOK_SECRET,
+            "PAYMENT_CREDENTIALS_ENCRYPTION_KEY",
+            "PAYMENT_CREDENTIALS_ENCRYPTION_KEY_ID",
+        )
+        environ = {key: config.get(key) for key in keys if config.get(key) is not None}
+        return cls(
+            db,
+            feature_enabled=config.get("MERCADOPAGO_ACCOUNT_MANAGEMENT_ENABLED", False),
+            environ=environ,
+        )
+
     def resolve_for_new_charge(self):
         """Resolve the only account allowed to receive a new charge."""
         row = self.db.execute(
@@ -95,6 +111,34 @@ class PaymentProviderAccountService:
                 "A conta recebedora vinculada à cobrança não existe."
             )
         return self._managed_credentials(row)
+
+    def bind_new_charge(self, entity, entity_id):
+        """Select and persist a receiver atomically before provider I/O."""
+        tables = {"sale": "sales", "credit_topup": "bar_credit_topups"}
+        table = tables.get(entity)
+        if table is None:
+            raise ValueError("Entidade financeira desconhecida.")
+        with self._transaction():
+            self._lock_provider()
+            suffix = " FOR UPDATE" if self.db.is_postgres else ""
+            charge = self.db.execute(
+                f"SELECT id,provider_account_id FROM {table} WHERE id=?" + suffix,
+                (entity_id,),
+            ).fetchone()
+            if charge is None:
+                raise PaymentProviderConfigurationError(
+                    "A intencao financeira nao existe."
+                )
+            bound_account_id = _row_value(charge, "provider_account_id")
+            if bound_account_id is not None:
+                return self.resolve_for_existing_charge(bound_account_id)
+            resolved = self.resolve_for_new_charge()
+            self.db.execute(
+                f"UPDATE {table} SET provider_account_id=? WHERE id=? "
+                "AND provider_account_id IS NULL",
+                (resolved.account_id, entity_id),
+            )
+            return resolved
 
     def record_administrative_attempt(
         self,
