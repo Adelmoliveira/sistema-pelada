@@ -44,6 +44,15 @@ test('online navigation preserves server errors; APIs, POST and non-allowlisted 
     assert.equal(await sw.event('fetch',{request:{url:'https://gpcta.test'+path,method,mode:'cors'}}),undefined);
   }
 });
+test('Mercado Pago administration always bypasses Cache Storage',async()=>{
+  let calls=0;
+  const sw=worker(async(_request,options)=>{calls++;assert.equal(options.cache,'no-store');return new Response('private');});
+  for(const method of ['GET','POST']) {
+    const response=await sw.event('fetch',{request:{url:'https://gpcta.test/administracao/mercado-pago/validar',method,mode:'navigate'}});
+    assert.equal(await response.text(),'private');
+  }
+  assert.equal(calls,2); assert.equal(sw.writes,0);
+});
 test('cache refresh lifetime awaits the actual cache write',async()=>{
   const sw=worker(); await sw.event('fetch',{request:{url:'https://gpcta.test/static/style.css',method:'GET',mode:'cors'}});
   assert.equal(sw.writes,1);

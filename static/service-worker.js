@@ -123,9 +123,15 @@ self.addEventListener("message", event => {
 
 self.addEventListener("fetch", event => {
   const request = event.request;
-  if (request.method !== "GET") return;
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
+  // Credential-management traffic is always network-only. It must not be
+  // read from or written to Cache Storage, regardless of method or mode.
+  if (url.pathname.startsWith("/administracao/mercado-pago")) {
+    event.respondWith(fetch(request, {cache: "no-store"}));
+    return;
+  }
+  if (request.method !== "GET") return;
   if (request.mode === "navigate") {
     // Authenticated pages are network-only, never written to the offline cache.
     event.respondWith(fetch(request).catch(async () => {

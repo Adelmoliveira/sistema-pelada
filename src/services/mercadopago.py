@@ -59,6 +59,11 @@ def get_order(access_token, order_id):
     return _request("GET", f"/v1/orders/{order_id}", access_token)
 
 
+def get_current_user(access_token):
+    """Return the receiver identity associated with a production token."""
+    return _request("GET", "/users/me", access_token)
+
+
 def validate_webhook_signature(x_signature, x_request_id, data_id, secret):
     if not all((x_signature, x_request_id, data_id, secret)):
         return False

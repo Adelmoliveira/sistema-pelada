@@ -96,6 +96,36 @@ class PaymentProviderAccountService:
             )
         return self._managed_credentials(row)
 
+    def record_administrative_attempt(
+        self,
+        *,
+        actor_user_id,
+        operation,
+        success,
+        account_id=None,
+        request_id="",
+        source_ip="",
+    ):
+        """Audit a UI authorization or blocked-operation decision safely."""
+        allowed = {
+            "reauthenticate",
+            "transfer_permission",
+            "activate_blocked",
+            "unauthorized_access",
+        }
+        if operation not in allowed:
+            raise ValueError("Operação administrativa desconhecida.")
+        with self._transaction():
+            self._audit(
+                account_id,
+                "change_attempt",
+                success,
+                actor_user_id,
+                request_id=request_id,
+                source_ip=source_ip,
+                details={"operation": operation},
+            )
+
     def create_account(
         self,
         *,
@@ -176,7 +206,6 @@ class PaymentProviderAccountService:
         success,
         provider_user_id=None,
         provider_email_masked="",
-        error_code="",
         request_id="",
         source_ip="",
     ):
