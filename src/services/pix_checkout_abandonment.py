@@ -14,7 +14,7 @@ def closure_for_sale(db, sale_id):
     return dict(row) if row else None
 
 
-def cancel_client_checkout(db, sale_id, player_id, user_id, access_token):
+def cancel_client_checkout(db, sale_id, player_id, user_id, provider_accounts):
     sale = db.execute('SELECT * FROM sales WHERE id=? AND player_id=?', (sale_id, player_id)).fetchone()
     if not sale:
         raise PermissionError('Compra não encontrada ou de outro peladeiro.')
@@ -29,10 +29,10 @@ def cancel_client_checkout(db, sale_id, player_id, user_id, access_token):
     closure = request_closure(db, sale_id, 'client_cancel', requested_by=user_id, player_id=player_id)
     if closure['status'] == 'aborted_payment':
         raise ValueError('Pagamento confirmado durante a solicitação; compra preservada.')
-    return process_closure(db, sale_id, access_token)
+    return process_closure(db, sale_id, provider_accounts)
 
 
-def expire_recent_checkouts(db, access_token, not_before, now=None, limit=3):
+def expire_recent_checkouts(db, provider_accounts, not_before, now=None, limit=3):
     """Explicit deployment cutoff is required; retries never reset checkout age.
 
     Five minutes starts closure. Provider uncertainty keeps the reservation.
@@ -59,7 +59,7 @@ def expire_recent_checkouts(db, access_token, not_before, now=None, limit=3):
         if not can_abandon_checkout(db, sale):
             continue
         request_closure(db, sale['id'], 'timeout', now=now)
-        closure = process_closure(db, sale['id'], access_token)
+        closure = process_closure(db, sale['id'], provider_accounts)
         result['processed'] += 1
         result['completed' if closure['status']=='completed' else 'aborted' if closure['status']=='aborted_payment' else 'pending'] += 1
     return result

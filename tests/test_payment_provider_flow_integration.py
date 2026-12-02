@@ -101,6 +101,38 @@ class PaymentProviderFinancialFlowTests(unittest.TestCase):
         with self.client.session_transaction() as session:
             session["user_id"] = self.user_id
 
+    def login_manager(self):
+        with app.app_context():
+            db = get_db()
+            db.execute(
+                "UPDATE users SET role='manager',player_id=NULL WHERE id=?", (self.user_id,)
+            )
+            db.commit()
+        with self.client.session_transaction() as session:
+            session["user_id"] = self.user_id
+
+    def sports_backorder(self):
+        with app.app_context():
+            db = get_db()
+            sale_id = db.execute(
+                """INSERT INTO sales(player_id,payment_method,total_cents,paid,payment_status)
+                   VALUES(?,'Dinheiro',300,0,'pending_cash')""",
+                (self.player_id,),
+            ).lastrowid
+            item_id = db.execute(
+                """INSERT INTO sale_items(sale_id,product_id,quantity,unit_price_cents,unit_cost_cents)
+                   VALUES(?,?,?,?,?)""",
+                (sale_id, self.product_id, 1, 300, 100),
+            ).lastrowid
+            db.execute(
+                """INSERT INTO sports_sale_item_details
+                   (sale_item_id,variant_id,order_mode,fulfillment_status)
+                   VALUES(?,1,'backorder','available')""",
+                (item_id,),
+            )
+            db.commit()
+        return sale_id, item_id
+
     @staticmethod
     def order(order_id, reference=None):
         value = {
@@ -339,6 +371,65 @@ class PaymentProviderFinancialFlowTests(unittest.TestCase):
             db = get_db()
             completed = db.execute("SELECT paid,payment_status,provider_account_id FROM sales WHERE id=?", (completed_id,)).fetchone()
             self.assertEqual((completed["paid"], completed["payment_status"], completed["provider_account_id"]), (1, "approved", None))
+
+    def test_sports_backorder_pix_binds_managed_account_before_provider_call(self):
+        self.enable_management()
+        account_id = self.ready_account("Encomendas", "backorder-managed-token")
+        self.login_manager()
+        sale_id, item_id = self.sports_backorder()
+
+        def provider(token, reference, amount, key, email):
+            self.assertEqual(token, "backorder-managed-token")
+            with app.app_context():
+                intent = get_db().execute(
+                    """SELECT provider_account_id,payment_status,external_reference,idempotency_key
+                       FROM sales WHERE id=?""",
+                    (sale_id,),
+                ).fetchone()
+                self.assertEqual(intent["provider_account_id"], account_id)
+                self.assertEqual(intent["payment_status"], "creating")
+                self.assertEqual((intent["external_reference"], intent["idempotency_key"]), (reference, key))
+            return self.order("BACKORDER-MANAGED", reference)
+
+        with patch("src.routes.sales.create_pix_order", side_effect=provider) as create:
+            response = self.client.post(
+                f"/material-esportivo/vendas/{item_id}/pagamento",
+                json={"payment_method": "Pix"},
+            )
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(create.call_count, 1)
+        with app.app_context():
+            sale = get_db().execute("SELECT * FROM sales WHERE id=?", (sale_id,)).fetchone()
+            self.assertEqual((sale["paid"], sale["payment_status"]), (0, "pending"))
+
+    def test_sports_backorder_timeout_reuses_original_account_and_intent(self):
+        self.enable_management()
+        old_id = self.ready_account("Encomenda antiga", "backorder-old-token")
+        self.login_manager()
+        sale_id, item_id = self.sports_backorder()
+        recovered = self.order("BACKORDER-RECOVERED")
+        with patch(
+            "src.routes.sales.create_pix_order",
+            side_effect=[MercadoPagoConnectionError("timeout"), recovered],
+        ) as create:
+            first = self.client.post(
+                f"/material-esportivo/vendas/{item_id}/pagamento",
+                json={"payment_method": "Pix"},
+            )
+            new_id = self.ready_account("Encomenda nova", "backorder-new-token")
+            second = self.client.post(
+                f"/material-esportivo/vendas/{item_id}/pagamento",
+                json={"payment_method": "Pix"},
+            )
+        self.assertNotEqual(old_id, new_id)
+        self.assertEqual((first.status_code, second.status_code), (502, 200))
+        self.assertEqual(create.call_count, 2)
+        self.assertEqual(create.call_args_list[0].args[:4], create.call_args_list[1].args[:4])
+        self.assertEqual(create.call_args_list[1].args[0], "backorder-old-token")
+        with app.app_context():
+            sale = get_db().execute("SELECT * FROM sales WHERE id=?", (sale_id,)).fetchone()
+            self.assertEqual(sale["provider_account_id"], old_id)
+            self.assertEqual((sale["paid"], sale["payment_status"]), (0, "pending"))
 
 
 if __name__ == "__main__":

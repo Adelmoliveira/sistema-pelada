@@ -11,6 +11,10 @@ from werkzeug.security import generate_password_hash, check_password_hash
 from src.db import get_db
 from src.catalog import SPORTS_MATERIAL_CATEGORY
 from src.services.material_photos import process_material_photo, process_club_qr_image
+from src.services.payment_provider_accounts import (
+    PaymentProviderAccountError,
+    PaymentProviderAccountService,
+)
 from src.utils import local_today, service_medals
 
 bp = Blueprint("auth", __name__)
@@ -932,16 +936,19 @@ def my_purchases():
 def cancel_pix_purchase(sale_id):
     if not current_app.config.get('EXTERNAL_PAYMENTS_ENABLED', False):
         return jsonify(error="Cancelamento Pix indisponível neste ambiente."), 403
-    token = current_app.config.get('MERCADOPAGO_ACCESS_TOKEN')
-    if not token:
-        return jsonify(error="Mercado Pago não configurado."), 503
     from src.services.pix_checkout_abandonment import cancel_client_checkout
     try:
-        closure = cancel_client_checkout(get_db(), sale_id, g.user['player_id'], g.user['id'], token)
+        db = get_db()
+        closure = cancel_client_checkout(
+            db, sale_id, g.user['player_id'], g.user['id'],
+            PaymentProviderAccountService.from_config(db, current_app.config),
+        )
     except PermissionError as exc:
         return jsonify(error=str(exc)), 403
     except ValueError as exc:
         return jsonify(error=str(exc)), 409
+    except PaymentProviderAccountError:
+        return jsonify(error="A conta recebedora da cobrança está indisponível."), 503
     message = ('Compra expirada' if closure['reason']=='timeout' else 'Compra cancelada') if closure['status']=='completed' else 'Compra preservada: pagamento confirmado' if closure['status']=='aborted_payment' else 'Cancelamento em processamento'
     return jsonify(status=closure['status'], message=message), 200 if closure['status'] in {'completed','aborted_payment'} else 202
 

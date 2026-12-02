@@ -21,6 +21,10 @@ from src.services.finance_accounts import (
 )
 from src.services.finance_ledger_pdf import build_finance_ledger_pdf
 from src.services.monthly_sales_report import build_monthly_sales_pdf, monthly_sales_data
+from src.services.payment_provider_accounts import (
+    PaymentProviderAccountError,
+    PaymentProviderAccountService,
+)
 from src.services.push_notifications import (
     send_birthday_notifications,
     send_transfer_window_notifications,
@@ -1032,13 +1036,17 @@ def expire_pix_checkouts_cron():
     if not current_app.config.get('CRON_ENABLED', False) or not current_app.config.get('EXTERNAL_PAYMENTS_ENABLED', False):
         return jsonify(error="Expiração Pix indisponível neste ambiente."), 403
     cutoff = current_app.config.get('PIX_ABANDONMENT_NOT_BEFORE')
-    token = current_app.config.get('MERCADOPAGO_ACCESS_TOKEN')
-    if not cutoff or not token:
-        return jsonify(error="Configure o marco do deploy e Mercado Pago antes de habilitar a expiração."), 503
+    if not cutoff:
+        return jsonify(error="Configure o marco do deploy antes de habilitar a expiração."), 503
     from src.services.pix_checkout_abandonment import expire_recent_checkouts
     try:
-        result = expire_recent_checkouts(get_db(), token, cutoff)
-    except ValueError as exc:
+        db = get_db()
+        result = expire_recent_checkouts(
+            db,
+            PaymentProviderAccountService.from_config(db, current_app.config),
+            cutoff,
+        )
+    except (ValueError, PaymentProviderAccountError) as exc:
         return jsonify(error=str(exc)), 503
     return jsonify(ok=True, **result)
 

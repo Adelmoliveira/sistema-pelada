@@ -114,7 +114,12 @@ class PaymentProviderAccountService:
 
     def bind_new_charge(self, entity, entity_id):
         """Select and persist a receiver atomically before provider I/O."""
-        tables = {"sale": "sales", "credit_topup": "bar_credit_topups"}
+        tables = {
+            "sale": "sales",
+            "credit_topup": "bar_credit_topups",
+            "bar_installment_attempt": "bar_installment_payment_attempts",
+            "sports_installment_attempt": "sports_installment_payment_attempts",
+        }
         table = tables.get(entity)
         if table is None:
             raise ValueError("Entidade financeira desconhecida.")

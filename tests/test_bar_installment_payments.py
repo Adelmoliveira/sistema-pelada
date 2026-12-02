@@ -8,6 +8,12 @@ import test_bar_installments as fixtures
 from src.services.bar_installment_payments import create_installment_payment_attempt
 from src.services.bar_installment_reconciliation import find_installment_attempt, reconcile_installment_order
 from src.services.mercadopago import MercadoPagoError
+from src.db import ensure_payment_provider_schema_sqlite
+from src.services.payment_provider_accounts import (
+    PaymentProviderAccountError,
+    PaymentProviderAccountService,
+)
+from src.services.payment_provider_crypto import generate_key
 
 
 class BarInstallmentPaymentsTest(unittest.TestCase):
@@ -20,6 +26,7 @@ class BarInstallmentPaymentsTest(unittest.TestCase):
     def setup_payments(self):
         sql = Path('supabase/migrations/20261004230000_bar_installment_payment_attempts.sql').read_text()
         self.db.conn.executescript(sql.replace('BIGSERIAL PRIMARY KEY','INTEGER PRIMARY KEY').replace('TIMESTAMPTZ','TEXT'))
+        ensure_payment_provider_schema_sqlite(self.db.conn)
         self.db.execute("UPDATE players SET email='client@example.com' WHERE id=?", (self.player,))
         self.sale_data = self.sale()
         self.result = self.plan(self.sale_data)
@@ -41,6 +48,35 @@ class BarInstallmentPaymentsTest(unittest.TestCase):
     def attempts(self):
         with patch('src.services.bar_installment_payments.create_pix_order', side_effect=[self.order(1),self.order(2)]):
             return self.charge(1), self.charge(2)
+
+    def provider_service(self, *, managed=False):
+        actor = self.db.execute(
+            "INSERT INTO users(username,name,password_hash,role) VALUES(?,?,?,'manager')",
+            (f"provider-{self.db.execute('SELECT COUNT(*) FROM users').fetchone()[0]}",
+             "Provider Admin", "x"),
+        ).lastrowid
+        environ = {
+            'MERCADOPAGO_ACCESS_TOKEN': 'legacy-installment-token',
+            'PAYMENT_CREDENTIALS_ENCRYPTION_KEY': generate_key(),
+        }
+        service = PaymentProviderAccountService(
+            self.db, feature_enabled=True, environ=environ
+        )
+        if not managed:
+            self.db.commit()
+            return service, None
+        account_id = service.create_account(
+            display_name='Conta Parcelas', access_token='managed-installment-token',
+            webhook_secret='managed-webhook', actor_user_id=actor,
+        )
+        service.record_identity_validation(
+            account_id, actor_user_id=actor, success=True,
+            provider_user_id='provider-installments',
+        )
+        service.record_webhook_verification(account_id, actor_user_id=actor, success=True)
+        service.record_operational_test(account_id, actor_user_id=actor, success=True)
+        service.activate_account(account_id, actor_user_id=actor)
+        return service, account_id
 
     def state(self):
         return (dict(self.db.execute('SELECT * FROM sales WHERE id=?',(self.sale_id,)).fetchone()),
@@ -166,6 +202,66 @@ class BarInstallmentPaymentsTest(unittest.TestCase):
             create_installment_payment_attempt(self.db,self.installments[0]['id'],'fake',player_id=self.player+1)
         api.assert_not_called()
 
+    def test_provider_account_binding_legacy_and_managed(self):
+        self.setup_payments()
+        legacy, _ = self.provider_service()
+        with patch('src.services.bar_installment_payments.create_pix_order', return_value=self.order(1)) as api:
+            legacy_attempt = create_installment_payment_attempt(
+                self.db, self.installments[0]['id'], provider_accounts=legacy
+            )
+        self.assertEqual(api.call_args.args[0], 'legacy-installment-token')
+        self.assertIsNone(legacy_attempt['provider_account_id'])
+
+        managed, account_id = self.provider_service(managed=True)
+        with patch('src.services.bar_installment_payments.create_pix_order', return_value=self.order(2)) as api:
+            managed_attempt = create_installment_payment_attempt(
+                self.db, self.installments[1]['id'], provider_accounts=managed
+            )
+        self.assertEqual(api.call_args.args[0], 'managed-installment-token')
+        self.assertEqual(managed_attempt['provider_account_id'], account_id)
+
+    def test_timeout_recovery_reuses_attempt_key_and_original_account(self):
+        self.setup_payments()
+        service, account_id = self.provider_service(managed=True)
+        key = str(uuid4())
+        timeout = MercadoPagoError('timeout')
+        timeout.__cause__ = TimeoutError('unknown provider outcome')
+        with patch(
+            'src.services.bar_installment_payments.create_pix_order',
+            side_effect=[timeout, self.order(1)],
+        ) as api:
+            with self.assertRaises(MercadoPagoError):
+                create_installment_payment_attempt(
+                    self.db, self.installments[0]['id'], idempotency_key=key,
+                    provider_accounts=service,
+                )
+            recovered = create_installment_payment_attempt(
+                self.db, self.installments[0]['id'], idempotency_key=key,
+                provider_accounts=service,
+            )
+        self.assertEqual(api.call_count, 2)
+        self.assertEqual(api.call_args_list[0].args[:4], api.call_args_list[1].args[:4])
+        self.assertEqual(recovered['provider_account_id'], account_id)
+        self.assertEqual(
+            self.db.execute('SELECT COUNT(*) FROM bar_installment_payment_attempts').fetchone()[0],
+            1,
+        )
+
+    def test_corrupted_managed_credential_never_falls_back_for_installment(self):
+        self.setup_payments()
+        service, account_id = self.provider_service(managed=True)
+        self.db.execute(
+            'UPDATE payment_provider_credentials SET access_token_ciphertext=? WHERE account_id=?',
+            (b'invalid-ciphertext', account_id),
+        )
+        self.db.commit()
+        with patch('src.services.bar_installment_payments.create_pix_order') as api, \
+             self.assertRaises(PaymentProviderAccountError):
+            create_installment_payment_attempt(
+                self.db, self.installments[0]['id'], provider_accounts=service
+            )
+        api.assert_not_called()
+
 
 import test_mercadopago as route_fixtures
 from app import app
@@ -188,6 +284,7 @@ class BarInstallmentRoutesTest(unittest.TestCase):
             for name in ('20261004220000_bar_installment_plans.sql','20261004230000_bar_installment_payment_attempts.sql'):
                 sql=Path('supabase/migrations/'+name).read_text()
                 db.conn.executescript(sql.replace('BIGSERIAL PRIMARY KEY','INTEGER PRIMARY KEY').replace('TIMESTAMPTZ','TEXT'))
+            ensure_payment_provider_schema_sqlite(db.conn)
             db.execute('UPDATE products SET case_sale_enabled=1,units_per_case=24,price_cents=1500 WHERE id=?',(self.product_id,))
             self.sale_id=db.execute("INSERT INTO sales(player_id,payment_method,total_cents,paid,payment_status) VALUES(?,'Pix',36000,0,'pending')",(self.player_id,)).lastrowid
             db.execute('INSERT INTO sale_items(sale_id,product_id,quantity,unit_price_cents) VALUES(?,?,24,1500)',(self.sale_id,self.product_id))

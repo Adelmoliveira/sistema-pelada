@@ -137,12 +137,26 @@ def _charges(db, sale):
     domain = _domain(db, sale['id'])
     if not domain:
         # An in-flight whole-sale checkout may have no provider id yet.
-        return [(None, sale['mercadopago_order_id'], sale['external_reference'])]
-    rows = db.execute(f'''SELECT a.id,a.mercado_pago_order_id,a.external_reference
+        return [(None, sale['mercadopago_order_id'], sale['external_reference'],
+                 sale['provider_account_id'])]
+    rows = db.execute(f'''SELECT a.*
         FROM {domain}_installment_payment_attempts a JOIN {domain}_installments i ON i.id=a.installment_id
         JOIN {domain}_installment_plans p ON p.id=i.plan_id WHERE p.sale_id=? ORDER BY a.id''',
         (sale['id'],)).fetchall()
-    return [(r['id'], r['mercado_pago_order_id'], r['external_reference']) for r in rows]
+    return [(r['id'], r['mercado_pago_order_id'], r['external_reference'],
+             r['provider_account_id'] if 'provider_account_id' in r.keys() else None)
+            for r in rows]
+
+
+def _charge_access_token(provider_accounts, provider_account_id):
+    """Resolve one immutable charge association; strings keep old test callers."""
+    if hasattr(provider_accounts, 'resolve_for_existing_charge'):
+        return provider_accounts.resolve_for_existing_charge(
+            provider_account_id
+        ).access_token
+    if not provider_accounts:
+        raise ValueError('Mercado Pago não configurado.')
+    return provider_accounts
 
 
 def _reconcile(db, sale_id, order):
@@ -198,7 +212,7 @@ def _release_stock(db, sale_id):
         _release_bar_stock(db, sale_id)
 
 
-def process_closure(db, sale_id, access_token):
+def process_closure(db, sale_id, provider_accounts):
     """Retry with the same per-order cancellation key. No locks held over HTTP."""
     with db:
         sale = _lock_sale(db, sale_id)
@@ -215,9 +229,12 @@ def process_closure(db, sale_id, access_token):
         _update(db, sale_id, 'awaiting_provider')
         db.execute('UPDATE pix_checkout_closures SET provider_cancel_requested_at=COALESCE(provider_cancel_requested_at,CURRENT_TIMESTAMP) WHERE sale_id=?', (sale_id,))
     try:
-        for attempt_id, order_id, reference in charges:
+        for attempt_id, order_id, reference, provider_account_id in charges:
             if not order_id:
                 raise ValueError('Resultado de criação desconhecido; recuperar order antes de encerrar.')
+            access_token = _charge_access_token(
+                provider_accounts, provider_account_id
+            )
             order = get_order(access_token, order_id)
             if str(order.get('id')) != str(order_id) or not reference or order.get('external_reference') != reference:
                 raise ValueError('Identidade externa divergente.')

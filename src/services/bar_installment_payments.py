@@ -20,19 +20,26 @@ def _attempt(db, attempt_id):
                            (attempt_id,)).fetchone())
 
 
-def create_installment_payment_attempt(db, installment_id, access_token, idempotency_key=None, player_id=None):
-    """Persist intent before the API call; replay never repeats that call.
+def create_installment_payment_attempt(
+    db,
+    installment_id,
+    access_token=None,
+    idempotency_key=None,
+    player_id=None,
+    provider_accounts=None,
+):
+    """Persist intent before I/O and recover unknown outcomes idempotently.
 
     An active QR or an in-flight attempt is reused even with a different key,
     preventing concurrent live charges. An expired QR allows a new attempt,
     without changing installment due dates or payment states.
     The optional player_id enforces client ownership; staff omit it.
     This service owns its transactions. No sale, plan, installment or stock
-    is updated here. 'creating' attempts require reconciliation after a crash.
+    is updated here. Managed retries reuse the original key and account.
     """
     if type(installment_id) is not int or installment_id <= 0:
         raise ValueError('Parcela inválida.')
-    if not access_token:
+    if not access_token and provider_accounts is None:
         raise ValueError('Mercado Pago não configurado.')
     try:
         key = str(UUID(str(idempotency_key))) if idempotency_key is not None else str(uuid4())
@@ -62,36 +69,54 @@ def create_installment_payment_attempt(db, installment_id, access_token, idempot
         email = str(installment['email'] or '').strip()
         if '@' not in email:
             raise ValueError('Cadastre um e-mail válido para o peladeiro.')
+        recover = None
         previous = db.execute('SELECT * FROM bar_installment_payment_attempts WHERE idempotency_key=?',
                               (key,)).fetchone()
         if previous:
             if previous['installment_id'] != installment_id:
                 raise ValueError('Chave de idempotência já utilizada por outra parcela.')
-            return dict(previous)
-        active = db.execute(
-            "SELECT * FROM bar_installment_payment_attempts WHERE installment_id=? AND status IN ('creating','pending') ORDER BY id DESC",
-            (installment_id,),
-        ).fetchall()
-        for previous in active:
-            expires = previous['expires_at']
-            expiration = datetime.fromisoformat(str(expires)) if expires else None
-            if expiration and expiration.tzinfo is None:
-                expiration = expiration.replace(tzinfo=timezone.utc)
-            if previous['status'] == 'creating' or expiration is None or expiration > now:
+            if previous['status'] != 'creating' or provider_accounts is None:
                 return dict(previous)
-            db.execute("UPDATE bar_installment_payment_attempts SET status='expired',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='pending'",
-                       (previous['id'],))
-        reference = f"bar2x_p{installment['plan_id']}_i{installment['installment_number']}_a{uuid4().hex}"
-        expires_at = (now + timedelta(minutes=30)).isoformat()
-        attempt_id = db.execute(
-            '''INSERT INTO bar_installment_payment_attempts
-               (installment_id,amount_cents,external_reference,idempotency_key,expires_at)
-               VALUES(?,?,?,?,?)''',
-            (installment_id, installment['amount_cents'], reference, key, expires_at),
-        ).lastrowid
+            recover = previous
+        if recover is None:
+            active = db.execute(
+                "SELECT * FROM bar_installment_payment_attempts WHERE installment_id=? AND status IN ('creating','pending') ORDER BY id DESC",
+                (installment_id,),
+            ).fetchall()
+            for previous in active:
+                expires = previous['expires_at']
+                expiration = datetime.fromisoformat(str(expires)) if expires else None
+                if expiration and expiration.tzinfo is None:
+                    expiration = expiration.replace(tzinfo=timezone.utc)
+                if previous['status'] == 'creating':
+                    if provider_accounts is None:
+                        return dict(previous)
+                    recover = previous
+                    break
+                if expiration is None or expiration > now:
+                    return dict(previous)
+                db.execute("UPDATE bar_installment_payment_attempts SET status='expired',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='pending'",
+                           (previous['id'],))
+        if recover is not None:
+            attempt_id = recover['id']
+            reference = recover['external_reference']
+            key = recover['idempotency_key']
+        else:
+            reference = f"bar2x_p{installment['plan_id']}_i{installment['installment_number']}_a{uuid4().hex}"
+            expires_at = (now + timedelta(minutes=30)).isoformat()
+            attempt_id = db.execute(
+                '''INSERT INTO bar_installment_payment_attempts
+                   (installment_id,amount_cents,external_reference,idempotency_key,expires_at)
+                   VALUES(?,?,?,?,?)''',
+                (installment_id, installment['amount_cents'], reference, key, expires_at),
+            ).lastrowid
 
     # The durable attempt exists even if the external request fails.
     try:
+        if provider_accounts is not None:
+            access_token = provider_accounts.bind_new_charge(
+                "bar_installment_attempt", attempt_id
+            ).access_token
         order = create_installment_pix_order(access_token, installment, reference, key, email)
         payments = (order.get('transactions') or {}).get('payments') or []
         payment = payments[0] if payments else {}
