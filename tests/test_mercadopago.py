@@ -4832,14 +4832,14 @@ class MercadoPagoFlowTest(unittest.TestCase):
             "total_paid_amount": "3.00",
             "transactions": {"payments": [{"id": "PAY-WEBHOOK"}]},
         }
-        with patch("src.routes.sales.get_order") as get_order_mock:
+        with patch("src.routes.sales.get_order", return_value=approved) as get_order_mock:
             response = self.client.post(
                 f"/webhooks/mercadopago?data.id={data_id}&type=order",
                 headers={"X-Request-Id": request_id, "X-Signature": f"ts={timestamp},v1={signature}"},
                 json={"type": "order", "data": approved},
             )
         self.assertEqual(response.status_code, 200)
-        get_order_mock.assert_not_called()
+        get_order_mock.assert_called_once_with("APP_USR-test", data_id)
         with app.app_context():
             db = get_db()
             sale = db.execute("SELECT * FROM sales WHERE id=?", (sale_id,)).fetchone()
@@ -5359,11 +5359,12 @@ class MercadoPagoFlowTest(unittest.TestCase):
             "total_paid_amount": "6.00",
             "transactions": {"payments": [{"id": "PAY-DELIVERY"}]},
         }
-        response = self.client.post(
-            f"/webhooks/mercadopago?data.id={data_id}&type=order",
-            headers={"X-Request-Id": request_id, "X-Signature": f"ts={timestamp},v1={signature}"},
-            json={"type": "order", "data": approved},
-        )
+        with patch("src.routes.sales.get_order", return_value=approved):
+            response = self.client.post(
+                f"/webhooks/mercadopago?data.id={data_id}&type=order",
+                headers={"X-Request-Id": request_id, "X-Signature": f"ts={timestamp},v1={signature}"},
+                json={"type": "order", "data": approved},
+            )
         self.assertEqual(response.status_code, 200)
 
         with self.client.session_transaction() as session:

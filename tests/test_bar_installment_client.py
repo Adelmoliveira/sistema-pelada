@@ -5,13 +5,15 @@ from uuid import uuid4
 
 import test_mercadopago as fixtures
 from app import app
-from src.db import get_db
+from src.db import get_db, ensure_payment_provider_schema_sqlite
 from src.services.bar_installment_reconciliation import reconcile_installment_order
 
 
 class BarInstallmentClientTest(unittest.TestCase):
-    setUp = fixtures.MercadoPagoFlowTest.setUp
     tearDown = fixtures.MercadoPagoFlowTest.tearDown
+
+    def setUp(self):
+        fixtures.MercadoPagoFlowTest.setUp(self)
     create_sports_schema = fixtures.MercadoPagoFlowTest.create_sports_schema
     login_manager = fixtures.MercadoPagoFlowTest.login_manager
     headers = fixtures.MercadoPagoFlowTest.headers
@@ -23,6 +25,7 @@ class BarInstallmentClientTest(unittest.TestCase):
             for name in ('20261004220000_bar_installment_plans.sql','20261004230000_bar_installment_payment_attempts.sql'):
                 sql=Path('supabase/migrations/'+name).read_text()
                 db.conn.executescript(sql.replace('BIGSERIAL PRIMARY KEY','INTEGER PRIMARY KEY').replace('TIMESTAMPTZ','TEXT'))
+            ensure_payment_provider_schema_sqlite(db.conn)
             db.execute('UPDATE products SET case_sale_enabled=1,units_per_case=24,price_cents=1500,stock=100 WHERE id=?',(self.product_id,))
             self.client_id=db.execute("INSERT INTO users(username,name,password_hash,role,player_id) VALUES('barclient','Cliente','hash','client',?)",(self.player_id,)).lastrowid
             db.commit()

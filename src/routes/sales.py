@@ -8,6 +8,7 @@ from src.services.bar_installment_reconciliation import (
 )
 import uuid
 import json
+from decimal import Decimal, InvalidOperation
 from datetime import date, datetime, timedelta
 from flask import Blueprint, render_template, request, redirect, url_for, flash, g, jsonify, current_app, send_file
 from itsdangerous import BadData, URLSafeTimedSerializer
@@ -25,6 +26,12 @@ from src.services.mercadopago import (
 from src.services.payment_provider_accounts import (
     PaymentProviderAccountError,
     PaymentProviderAccountService,
+)
+from src.services.mercadopago_webhook import (
+    WebhookCandidateAmbiguous,
+    WebhookCandidateNotFound,
+    resolve_authenticated_charge,
+    select_candidate,
 )
 from src.services.stock_alerts import notify_low_stock
 from src.services.bar_credits import (
@@ -245,9 +252,12 @@ def apply_mercadopago_status(db, sale, order):
     payment_id = order_payment_id(order)
     paid_amount = order.get("total_paid_amount") or order.get("total_amount") or "0"
     try:
-        paid_cents = round(float(paid_amount) * 100)
-    except (TypeError, ValueError):
-        paid_cents = 0
+        amount = Decimal(str(paid_amount)) * 100
+        if not amount.is_finite() or amount != amount.to_integral_value():
+            raise ValueError("Valor monetário inválido.")
+        paid_cents = int(amount)
+    except (InvalidOperation, TypeError, ValueError) as exc:
+        raise ValueError("Valor recebido inválido.") from exc
 
     reservation = db.execute(
         "SELECT amount_cents,status,expires_at FROM bar_credit_reservations WHERE sale_id=?",
@@ -3014,83 +3024,91 @@ def mercadopago_webhook():
     payload = request.get_json(silent=True) or {}
     notification_data = payload.get("data") or {}
     data_id = request.args.get("data.id") or notification_data.get("id")
-    secret = current_app.config.get("MERCADOPAGO_WEBHOOK_SECRET")
+
+    if notification_data.get("type") not in (None, "online"):
+        if not validate_webhook_signature(
+            request.headers.get("X-Signature", ""),
+            request.headers.get("X-Request-Id", ""),
+            str(data_id or ""),
+            current_app.config.get("MERCADOPAGO_WEBHOOK_SECRET"),
+        ):
+            return "", 401
+        return "", 200
+
+    db = get_db()
+    resolver = _payment_provider_accounts(db)
+    try:
+        candidate_account_id = select_candidate(db, payload, str(data_id or ""))
+        resolved = resolver.resolve_for_existing_charge(candidate_account_id)
+    except WebhookCandidateAmbiguous:
+        return "", 409
+    except (WebhookCandidateNotFound, PaymentProviderAccountError):
+        return "", 503
+
     if not validate_webhook_signature(
         request.headers.get("X-Signature", ""),
         request.headers.get("X-Request-Id", ""),
         str(data_id or ""),
-        secret,
+        resolved.webhook_secret,
     ):
         return "", 401
 
-    # A aplicação processa somente orders do Pix online. O simulador do painel
-    # envia uma order genérica do Point (`type=point`) com ID fictício; depois
-    # de validar a assinatura, basta confirmar o recebimento desse evento.
-    if notification_data.get("type") not in (None, "online"):
-        return "", 200
+    signed_receiver_id = str(payload.get("user_id") or "")
+    if candidate_account_id is not None and signed_receiver_id:
+        account = db.execute(
+            """SELECT provider_user_id FROM payment_provider_accounts
+               WHERE id=? AND provider='mercadopago'""",
+            (candidate_account_id,),
+        ).fetchone()
+        if not account or str(account["provider_user_id"] or "") != signed_receiver_id:
+            return "", 409
 
     try:
-        db = get_db()
-        installment_order = dict(notification_data)
-        installment_order['id'] = str(data_id or '')
-        bar_attempt = find_bar_attempt(db, installment_order)
-        if bar_attempt:
-            access_token, _ = mercadopago_config()
-            if not access_token:
-                return '', 503
-            order = get_order(access_token, str(data_id or bar_attempt['mercado_pago_order_id']))
-            confirmed = find_bar_attempt(db, order)
-            if not confirmed or confirmed['id'] != bar_attempt['id']:
-                raise ValueError('A consulta retornou outra tentativa Bar.')
-            reconcile_bar_order(db, order)
-            return '', 200
-        attempt = find_installment_attempt(db, installment_order)
-        if attempt:
-            # Financial confirmation always uses the authenticated provider response.
-            access_token, _ = mercadopago_config()
-            if not access_token:
-                return "", 503
-            order = get_order(access_token, str(data_id or attempt['mercado_pago_order_id']))
-            confirmed_attempt = find_installment_attempt(db, order)
-            if not confirmed_attempt or confirmed_attempt['id'] != attempt['id']:
-                raise ValueError("A consulta retornou outra tentativa Pix.")
-            reconcile_installment_order(db, order)
-            return "", 200
-        sale = db.execute(
-            "SELECT * FROM sales WHERE mercadopago_order_id=? OR external_reference=?",
-            (str(data_id or ""), notification_data.get("external_reference")),
-        ).fetchone()
-        if not sale:
-            topup = db.execute(
-                "SELECT * FROM bar_credit_topups WHERE mercadopago_order_id=? OR external_reference=?",
-                (str(data_id or ""), notification_data.get("external_reference")),
-            ).fetchone()
-            if topup:
-                order = notification_data
-                if not order.get("status"):
-                    access_token, _ = mercadopago_config()
-                    if not access_token:
-                        return "", 503
-                    order = get_order(access_token, str(data_id))
-                if order.get("status") == "processed" and order.get("status_detail") == "accredited":
-                    with db:
-                        approve_topup(db, topup, order_payment_id(order))
-                elif order.get("status") in ("expired", "canceled"):
-                    db.execute("UPDATE bar_credit_topups SET payment_status=? WHERE id=? AND paid=0", (order["status"], topup["id"]))
-                    db.commit()
-                return "", 200
-            # O simulador usa IDs fictícios. Uma notificação válida, mas sem uma
-            # cobrança local correspondente, deve apenas ser reconhecida.
-            return "", 200
+        order = get_order(resolved.access_token, str(data_id or ""))
+        charge = resolve_authenticated_charge(db, order, candidate_account_id)
+        if order.get("currency_id") not in (None, "BRL"):
+            raise ValueError("Moeda da cobrança divergente.")
 
-        order = notification_data
-        if not order.get("status"):
-            access_token, _ = mercadopago_config()
-            if not access_token:
-                return "", 503
-            order = get_order(access_token, str(data_id))
-        apply_mercadopago_status(db, sale, order)
+        if charge.entity == "bar_installment":
+            reconcile_bar_order(db, order)
+        elif charge.entity == "sports_installment":
+            reconcile_installment_order(db, order)
+        elif charge.entity == "credit_topup":
+            topup = db.execute(
+                "SELECT * FROM bar_credit_topups WHERE id=?", (charge.entity_id,)
+            ).fetchone()
+            if order.get("status") == "processed" and order.get("status_detail") == "accredited":
+                try:
+                    amount = Decimal(str(order.get("total_paid_amount"))) * 100
+                    if not amount.is_finite() or amount != amount.to_integral_value():
+                        raise ValueError("Valor inválido.")
+                    paid_cents = int(amount)
+                except (InvalidOperation, TypeError, ValueError) as exc:
+                    raise ValueError("Valor recebido inválido.") from exc
+                if paid_cents != int(topup["amount_cents"]):
+                    raise ValueError("Valor recebido diverge da recarga.")
+                with db:
+                    approve_topup(db, topup, order_payment_id(order))
+            elif order.get("status") in ("expired", "canceled"):
+                with db:
+                    db.execute(
+                        "UPDATE bar_credit_topups SET payment_status=? WHERE id=? AND paid=0",
+                        (order["status"], topup["id"]),
+                    )
+        else:
+            sale = db.execute("SELECT * FROM sales WHERE id=?", (charge.entity_id,)).fetchone()
+            apply_mercadopago_status(db, sale, order)
         return "", 200
+    except MercadoPagoConnectionError:
+        return "", 503
+    except WebhookCandidateAmbiguous as exc:
+        current_app.logger.warning("Webhook Mercado Pago rejeitado por divergência: %s", exc)
+        return "", 409
+    except (WebhookCandidateNotFound, PaymentProviderAccountError):
+        return "", 503
+    except ValueError as exc:
+        current_app.logger.warning("Webhook Mercado Pago rejeitado por divergência: %s", exc)
+        return "", 409
     except Exception as exc:
         current_app.logger.error(f"Erro ao processar webhook Mercado Pago: {exc}")
         return "", 500

@@ -324,7 +324,7 @@ class BarInstallmentRoutesTest(unittest.TestCase):
         self.setup_bar()
         with patch('src.routes.sales.validate_webhook_signature',return_value=True),patch('src.routes.sales.apply_mercadopago_status') as legacy:
             response=self.client.post('/webhooks/mercadopago',json={'data':{'id':'unknown','external_reference':'bar2x_unknown'}})
-        self.assertEqual(response.status_code,500)
+        self.assertEqual(response.status_code,503)
         legacy.assert_not_called()
 
     def test_provider_mismatch_does_not_approve(self):
@@ -332,7 +332,7 @@ class BarInstallmentRoutesTest(unittest.TestCase):
         wrong=dict(self.event,external_reference='bar2x_unknown')
         with patch('src.routes.sales.validate_webhook_signature',return_value=True),patch('src.routes.sales.get_order',return_value=wrong):
             response=self.client.post('/webhooks/mercadopago',json={'data':{'id':'BAR-ROUTE-1'}})
-        self.assertEqual(response.status_code,500)
+        self.assertEqual(response.status_code,409)
         with app.app_context():
             self.assertEqual(get_db().execute('SELECT status FROM bar_installments WHERE id=?',(self.installment_id,)).fetchone()[0],'pending')
 

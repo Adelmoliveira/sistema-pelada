@@ -1,6 +1,8 @@
 import os
 import tempfile
 import unittest
+import hashlib
+import hmac
 from pathlib import Path
 from unittest.mock import patch
 
@@ -58,7 +60,8 @@ class PaymentProviderFinancialFlowTests(unittest.TestCase):
                    CREATE TABLE sports_stock_reservations (
                        id INTEGER PRIMARY KEY, sale_item_id INTEGER NOT NULL UNIQUE,
                        variant_id INTEGER NOT NULL, quantity INTEGER NOT NULL,
-                       status TEXT NOT NULL DEFAULT 'reserved'
+                       status TEXT NOT NULL DEFAULT 'reserved',
+                       updated_at TEXT DEFAULT CURRENT_TIMESTAMP
                    );"""
             )
             self.user_id = db.execute(
@@ -177,6 +180,15 @@ class PaymentProviderFinancialFlowTests(unittest.TestCase):
             MERCADOPAGO_ACCOUNT_MANAGEMENT_ENABLED=True,
             PAYMENT_CREDENTIALS_ENCRYPTION_KEY=generate_key(),
         )
+
+    def webhook_headers(self, data_id, secret, request_id="stage6-webhook"):
+        timestamp = "1742505638683"
+        manifest = f"id:{data_id.lower()};request-id:{request_id};ts:{timestamp};"
+        digest = hmac.new(secret.encode(), manifest.encode(), hashlib.sha256).hexdigest()
+        return {
+            "X-Request-Id": request_id,
+            "X-Signature": f"ts={timestamp},v1={digest}",
+        }
 
     def test_legacy_sale_and_topup_keep_null_account_association(self):
         with patch("src.routes.sales.create_pix_order", return_value=self.order("SALE-LEGACY")) as sale_create:
@@ -429,6 +441,159 @@ class PaymentProviderFinancialFlowTests(unittest.TestCase):
         with app.app_context():
             sale = get_db().execute("SELECT * FROM sales WHERE id=?", (sale_id,)).fetchone()
             self.assertEqual(sale["provider_account_id"], old_id)
+            self.assertEqual((sale["paid"], sale["payment_status"]), (0, "pending"))
+
+    def test_historical_account_webhook_uses_original_secret_and_token(self):
+        self.enable_management()
+        old_id = self.ready_account("Webhook antiga", "old-webhook-token")
+        with patch("src.routes.sales.create_pix_order", return_value=self.order("ORDER-HISTORICAL")):
+            created = self.client.post(
+                "/pix/mercadopago/orders",
+                headers=self.sale_headers("historical-webhook-sale"),
+                json=self.sale_body(),
+            )
+        sale_id = created.get_json()["sale_id"]
+        new_id = self.ready_account("Webhook nova", "new-webhook-token")
+        self.assertNotEqual(old_id, new_id)
+        confirmed = {
+            "id": "ORDER-HISTORICAL",
+            "status": "processed",
+            "status_detail": "accredited",
+            "total_paid_amount": "3.00",
+            "currency_id": "BRL",
+            "transactions": {"payments": [{"id": "PAY-ORDER-HISTORICAL"}]},
+        }
+        with patch("src.routes.sales.get_order", return_value=confirmed) as provider:
+            response = self.client.post(
+                "/webhooks/mercadopago?data.id=ORDER-HISTORICAL&type=order",
+                headers=self.webhook_headers("ORDER-HISTORICAL", "webhook-Webhook antiga"),
+                json={"type": "order", "user_id": f"provider-{old_id}",
+                      "data": {"id": "ORDER-HISTORICAL", "type": "online"}},
+            )
+        self.assertEqual(response.status_code, 200)
+        provider.assert_called_once_with("old-webhook-token", "ORDER-HISTORICAL")
+        with app.app_context():
+            sale = get_db().execute("SELECT * FROM sales WHERE id=?", (sale_id,)).fetchone()
+            self.assertEqual((sale["paid"], sale["payment_status"], sale["provider_account_id"]),
+                             (1, "approved", old_id))
+
+    def test_webhook_never_falls_back_to_another_account_secret(self):
+        self.enable_management()
+        old_id = self.ready_account("Assinatura antiga", "old-signature-token")
+        with patch("src.routes.sales.create_pix_order", return_value=self.order("ORDER-SIGNED-OLD")):
+            self.client.post(
+                "/pix/mercadopago/orders",
+                headers=self.sale_headers("signed-old-sale"), json=self.sale_body(),
+            )
+        self.ready_account("Assinatura nova", "new-signature-token")
+        with patch("src.routes.sales.get_order") as provider:
+            response = self.client.post(
+                "/webhooks/mercadopago?data.id=ORDER-SIGNED-OLD&type=order",
+                headers=self.webhook_headers("ORDER-SIGNED-OLD", "webhook-Assinatura nova"),
+                json={"type": "order", "user_id": f"provider-{old_id}",
+                      "data": {"id": "ORDER-SIGNED-OLD", "type": "online"}},
+            )
+        self.assertEqual(response.status_code, 401)
+        provider.assert_not_called()
+
+    def test_early_webhook_recovers_by_persisted_reference_and_original_account(self):
+        self.enable_management()
+        account_id = self.ready_account("Webhook antecipado", "early-webhook-token")
+        with patch(
+            "src.routes.sales.create_pix_order",
+            side_effect=MercadoPagoConnectionError("timeout"),
+        ):
+            created = self.client.post(
+                "/pix/mercadopago/orders",
+                headers=self.sale_headers("early-webhook-sale"),
+                json=self.sale_body(),
+            )
+        self.assertEqual(created.status_code, 502)
+        with app.app_context():
+            sale = get_db().execute("SELECT * FROM sales").fetchone()
+            self.assertEqual(sale["provider_account_id"], account_id)
+            self.assertIsNone(sale["mercadopago_order_id"])
+            reference = sale["external_reference"]
+            sale_id = sale["id"]
+
+        confirmed = {
+            "id": "ORDER-EARLY",
+            "external_reference": reference,
+            "status": "processed",
+            "status_detail": "accredited",
+            "total_paid_amount": "3.00",
+            "currency_id": "BRL",
+            "transactions": {"payments": [{"id": "PAY-EARLY"}]},
+        }
+        with patch("src.routes.sales.get_order", return_value=confirmed) as provider:
+            response = self.client.post(
+                "/webhooks/mercadopago?data.id=ORDER-EARLY&type=order",
+                headers=self.webhook_headers("ORDER-EARLY", "webhook-Webhook antecipado"),
+                json={"type": "order", "user_id": f"provider-{account_id}",
+                      "data": {"id": "ORDER-EARLY", "type": "online"}},
+            )
+        self.assertEqual(response.status_code, 200)
+        provider.assert_called_once_with("early-webhook-token", "ORDER-EARLY")
+        with app.app_context():
+            sale = get_db().execute("SELECT * FROM sales WHERE id=?", (sale_id,)).fetchone()
+            self.assertEqual((sale["paid"], sale["provider_account_id"]), (1, account_id))
+
+    def test_duplicate_webhook_is_idempotent_and_receiver_mismatch_is_rejected(self):
+        self.enable_management()
+        account_id = self.ready_account("Replay", "replay-token")
+        with patch("src.routes.sales.create_pix_order", return_value=self.order("ORDER-REPLAY")):
+            created = self.client.post(
+                "/pix/mercadopago/orders",
+                headers=self.sale_headers("replay-sale"), json=self.sale_body(),
+            )
+        sale_id = created.get_json()["sale_id"]
+        confirmed = {
+            "id": "ORDER-REPLAY", "status": "processed", "status_detail": "accredited",
+            "total_paid_amount": "3.00", "currency_id": "BRL",
+            "transactions": {"payments": [{"id": "PAY-ORDER-REPLAY"}]},
+        }
+        request = dict(
+            path="/webhooks/mercadopago?data.id=ORDER-REPLAY&type=order",
+            headers=self.webhook_headers("ORDER-REPLAY", "webhook-Replay"),
+        )
+        with patch("src.routes.sales.get_order", return_value=confirmed):
+            first = self.client.post(request["path"], headers=request["headers"],
+                                     json={"type": "order", "user_id": f"provider-{account_id}",
+                                           "data": {"id": "ORDER-REPLAY", "type": "online"}})
+            second = self.client.post(request["path"], headers=request["headers"],
+                                      json={"type": "order", "user_id": f"provider-{account_id}",
+                                            "data": {"id": "ORDER-REPLAY", "type": "online"}})
+            mismatch = self.client.post(request["path"], headers=request["headers"],
+                                        json={"type": "order", "user_id": "another-receiver",
+                                              "data": {"id": "ORDER-REPLAY", "type": "online"}})
+        self.assertEqual((first.status_code, second.status_code, mismatch.status_code),
+                         (200, 200, 409))
+        with app.app_context():
+            sale = get_db().execute("SELECT * FROM sales WHERE id=?", (sale_id,)).fetchone()
+            self.assertEqual((sale["paid"], sale["mercadopago_payment_id"]),
+                             (1, "PAY-ORDER-REPLAY"))
+
+    def test_sale_webhook_rejects_fractional_cent_amount(self):
+        with patch("src.routes.sales.create_pix_order", return_value=self.order("ORDER-FRACTION")):
+            created = self.client.post(
+                "/pix/mercadopago/orders",
+                headers=self.sale_headers("fraction-sale"), json=self.sale_body(),
+            )
+        sale_id = created.get_json()["sale_id"]
+        confirmed = {
+            "id": "ORDER-FRACTION", "status": "processed", "status_detail": "accredited",
+            "total_paid_amount": "3.0000000000000001", "currency_id": "BRL",
+            "transactions": {"payments": [{"id": "PAY-ORDER-FRACTION"}]},
+        }
+        with patch("src.routes.sales.get_order", return_value=confirmed):
+            response = self.client.post(
+                "/webhooks/mercadopago?data.id=ORDER-FRACTION&type=order",
+                headers=self.webhook_headers("ORDER-FRACTION", "legacy-webhook-secret"),
+                json={"type": "order", "data": {"id": "ORDER-FRACTION", "type": "online"}},
+            )
+        self.assertEqual(response.status_code, 409)
+        with app.app_context():
+            sale = get_db().execute("SELECT * FROM sales WHERE id=?", (sale_id,)).fetchone()
             self.assertEqual((sale["paid"], sale["payment_status"]), (0, "pending"))
 
 
