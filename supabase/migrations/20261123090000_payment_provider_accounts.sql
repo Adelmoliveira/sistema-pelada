@@ -91,3 +91,43 @@ CREATE INDEX IF NOT EXISTS idx_bar_installment_payment_attempts_provider_account
     ON bar_installment_payment_attempts(provider_account_id);
 CREATE INDEX IF NOT EXISTS idx_sports_installment_payment_attempts_provider_account
     ON sports_installment_payment_attempts(provider_account_id);
+
+-- These tables are server-private. No policy is intentionally created: RLS
+-- therefore denies Supabase API roles while the table owner used by the
+-- backend retains its normal PostgreSQL owner access.
+ALTER TABLE payment_provider_accounts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE payment_provider_credentials ENABLE ROW LEVEL SECURITY;
+ALTER TABLE payment_provider_audit ENABLE ROW LEVEL SECURITY;
+
+REVOKE ALL PRIVILEGES ON TABLE
+    payment_provider_accounts,
+    payment_provider_credentials,
+    payment_provider_audit
+FROM PUBLIC;
+REVOKE ALL PRIVILEGES ON SEQUENCE
+    payment_provider_accounts_id_seq,
+    payment_provider_credentials_id_seq,
+    payment_provider_audit_id_seq
+FROM PUBLIC;
+
+-- Plain PostgreSQL test instances may not define Supabase's API roles.
+DO $payment_provider_private$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+        EXECUTE 'REVOKE ALL PRIVILEGES ON TABLE '
+            'payment_provider_accounts, payment_provider_credentials, '
+            'payment_provider_audit FROM anon';
+        EXECUTE 'REVOKE ALL PRIVILEGES ON SEQUENCE '
+            'payment_provider_accounts_id_seq, payment_provider_credentials_id_seq, '
+            'payment_provider_audit_id_seq FROM anon';
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+        EXECUTE 'REVOKE ALL PRIVILEGES ON TABLE '
+            'payment_provider_accounts, payment_provider_credentials, '
+            'payment_provider_audit FROM authenticated';
+        EXECUTE 'REVOKE ALL PRIVILEGES ON SEQUENCE '
+            'payment_provider_accounts_id_seq, payment_provider_credentials_id_seq, '
+            'payment_provider_audit_id_seq FROM authenticated';
+    END IF;
+END
+$payment_provider_private$;

@@ -19,6 +19,13 @@ MIGRATION = (
     / "migrations"
     / "20261123090000_payment_provider_accounts.sql"
 )
+PERMISSIONS_MIGRATION = (
+    Path(__file__).resolve().parents[1]
+    / "supabase"
+    / "migrations"
+    / "20261130100000_user_permissions.sql"
+)
+VERCEL_CONFIG = Path(__file__).resolve().parents[1] / "vercel.json"
 
 
 class PaymentProviderSchemaTests(unittest.TestCase):
@@ -173,6 +180,33 @@ class PaymentProviderPostgresMigrationTests(unittest.TestCase):
         self.assertNotIn("DROP TABLE", sql.upper())
         self.assertIn("BYTEA", sql)
         self.assertIn("JSONB", sql)
+
+    def test_sensitive_postgres_tables_are_private_to_backend(self):
+        account_sql = MIGRATION.read_text(encoding="utf-8")
+        permission_sql = PERMISSIONS_MIGRATION.read_text(encoding="utf-8")
+        for table in (
+            "payment_provider_accounts",
+            "payment_provider_credentials",
+            "payment_provider_audit",
+        ):
+            self.assertIn(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY", account_sql)
+        for table in ("user_permissions", "user_permission_audit"):
+            self.assertIn(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY", permission_sql)
+        for sql in (account_sql, permission_sql):
+            self.assertIn("FROM PUBLIC", sql)
+            self.assertIn("rolname = 'anon'", sql)
+            self.assertIn("FROM anon", sql)
+            self.assertIn("rolname = 'authenticated'", sql)
+            self.assertIn("FROM authenticated", sql)
+            self.assertNotIn("CREATE POLICY", sql.upper())
+
+    def test_feature_branch_cannot_create_vercel_deployments(self):
+        import json
+
+        config = json.loads(VERCEL_CONFIG.read_text(encoding="utf-8"))
+        deployments = config["git"]["deploymentEnabled"]
+        self.assertIs(deployments["feat/mercadopago-account-management"], False)
+        self.assertNotIn("master", deployments)
 
 
 class PaymentProviderCryptoTests(unittest.TestCase):

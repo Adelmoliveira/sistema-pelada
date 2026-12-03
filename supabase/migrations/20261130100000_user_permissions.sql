@@ -28,3 +28,34 @@ CREATE TABLE IF NOT EXISTS user_permission_audit (
 
 CREATE INDEX IF NOT EXISTS idx_user_permission_audit_permission
     ON user_permission_audit(permission,created_at);
+
+-- Authorization assignments and their audit trail are backend-only. No RLS
+-- policy is created, so Supabase API roles cannot read or mutate them.
+ALTER TABLE user_permissions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE user_permission_audit ENABLE ROW LEVEL SECURITY;
+
+REVOKE ALL PRIVILEGES ON TABLE
+    user_permissions,
+    user_permission_audit
+FROM PUBLIC;
+REVOKE ALL PRIVILEGES ON SEQUENCE
+    user_permissions_id_seq,
+    user_permission_audit_id_seq
+FROM PUBLIC;
+
+DO $user_permissions_private$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+        EXECUTE 'REVOKE ALL PRIVILEGES ON TABLE '
+            'user_permissions, user_permission_audit FROM anon';
+        EXECUTE 'REVOKE ALL PRIVILEGES ON SEQUENCE '
+            'user_permissions_id_seq, user_permission_audit_id_seq FROM anon';
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+        EXECUTE 'REVOKE ALL PRIVILEGES ON TABLE '
+            'user_permissions, user_permission_audit FROM authenticated';
+        EXECUTE 'REVOKE ALL PRIVILEGES ON SEQUENCE '
+            'user_permissions_id_seq, user_permission_audit_id_seq FROM authenticated';
+    END IF;
+END
+$user_permissions_private$;
