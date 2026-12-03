@@ -18,6 +18,14 @@
         <div class="card shadow-sm">
             <div class="card-header"><strong>Mensagem e programação</strong></div>
             <div class="card-body">
+                {% if legacy_payment_details_blocked %}
+                <div class="alert alert-info">
+                    Os pagamentos devem ser realizados exclusivamente pelo sistema em
+                    <strong>gpcta.com.br</strong>. Os lembretes continuam disponíveis, mas dados
+                    bancários e chaves Pix antigas não serão exibidos nem enviados. Este modelo
+                    seguro acompanha futuras mudanças de diretoria sem ajustes manuais.
+                </div>
+                {% endif %}
                 <form method="post" action="{{url_for('finance.save_reminder_settings')}}">
                     <input type="hidden" name="csrf_token" value="{{csrf_token()}}">
                     <div class="form-check form-switch mb-3">
@@ -34,7 +42,7 @@
                     <label class="form-label" for="schedule-day">Dia do mês</label>
                     <input id="schedule-day" class="form-control mb-3" type="number" name="schedule_day"
                         min="1" max="28" value="{{settings.schedule_day}}" required>
-                    <label class="form-label" for="subject">Assunto</label>
+                    {% if not legacy_payment_details_blocked %}<label class="form-label" for="subject">Assunto</label>
                     <input id="subject" class="form-control mb-3" name="subject" value="{{settings.subject}}" required>
                     <label class="form-label" for="body">Mensagem</label>
                     <textarea id="body" class="form-control font-monospace" name="body" rows="18"
@@ -45,6 +53,9 @@
                         <code>{% raw %}{{ meses }}{% endraw %}</code>, <code>{% raw %}{{ debito }}{% endraw %}</code> e
                         <code>{% raw %}{{ total }}{% endraw %}</code>. Use <code>**texto**</code> para negrito.
                     </div>
+                    {% else %}
+                    <p class="small text-muted">O assunto e o conteúdo são controlados pelo sistema. O lembrete informa o período e o valor pendente e direciona exclusivamente para https://gpcta.com.br.</p>
+                    {% endif %}
                     <button class="btn btn-primary">Salvar configuração</button>
                 </form>
             </div>

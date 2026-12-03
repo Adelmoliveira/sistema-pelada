@@ -4805,6 +4805,7 @@ class MercadoPagoFlowTest(unittest.TestCase):
 
     def test_legacy_pix_remains_available_until_credentials_are_configured(self):
         app.config.update(
+            PIX_KEY="legacy-test-pix-key",
             MERCADOPAGO_ACCESS_TOKEN=None,
             MERCADOPAGO_POS_ID=None,
             MERCADOPAGO_WEBHOOK_SECRET=None,

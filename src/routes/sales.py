@@ -33,6 +33,11 @@ from src.services.mercadopago_webhook import (
     resolve_authenticated_charge,
     select_candidate,
 )
+from src.services.static_pix_policy import (
+    StaticPixPolicyError,
+    legacy_static_pix_disclosure_guard,
+    legacy_static_pix_blocked,
+)
 from src.services.stock_alerts import notify_low_stock
 from src.services.bar_credits import (
     approve_topup,
@@ -62,6 +67,18 @@ from src.services.sale_payment_parts import (
 from src.catalog import SPORTS_MATERIAL_CATEGORY
 
 bp = Blueprint("sales", __name__)
+
+
+@bp.after_request
+def no_store_pix_responses(response):
+    if request.endpoint in {
+        "sales.pix_qrcode",
+        "sales.mercadopago_create_order",
+        "sales.mercadopago_order_status",
+    }:
+        response.headers["Cache-Control"] = "no-store, private"
+        response.headers["Pragma"] = "no-cache"
+    return response
 PIX_TOKEN_MAX_AGE = 60 * 60
 SPORTS_FULFILLMENT_TRANSITIONS = {
     ("ready", "reserved"): "delivered",
@@ -149,6 +166,14 @@ def mercadopago_config():
     )
 
 def mercadopago_enabled():
+    if not current_app.config.get("EXTERNAL_PAYMENTS_ENABLED", True):
+        return False
+    try:
+        if legacy_static_pix_blocked(get_db()):
+            return True
+    except StaticPixPolicyError:
+        # Prefer the dynamic path, which will fail closed in the resolver.
+        return True
     access_token, _ = mercadopago_config()
     return bool(access_token and current_app.config.get("MERCADOPAGO_WEBHOOK_SECRET"))
 
@@ -2694,19 +2719,29 @@ def pix_qrcode():
         return jsonify(error="Selecione produtos para gerar um Pix com valor válido."), 400
     
     try:
-        payload = pix_payload(
-            amount_cents,
-            current_app.config["PIX_KEY"],
-            current_app.config["PIX_MERCHANT_NAME"],
-            current_app.config["PIX_MERCHANT_CITY"]
-        )
-        encoded_image = generate_qrcode_base64(payload)
-        return jsonify(
-            payload=payload,
-            image=f"data:image/png;base64,{encoded_image}",
-            key=current_app.config["PIX_KEY"],
-            amount=money(amount_cents),
-        )
+        with legacy_static_pix_disclosure_guard(get_db()) as blocked:
+            if blocked:
+                return jsonify(
+                    error="O Pix manual legado foi desativado. Utilize as opções de pagamento do sistema."
+                ), 410
+            if not current_app.config.get("PIX_KEY"):
+                return jsonify(error="O Pix manual não está configurado."), 503
+            payload = pix_payload(
+                amount_cents,
+                current_app.config["PIX_KEY"],
+                current_app.config["PIX_MERCHANT_NAME"],
+                current_app.config["PIX_MERCHANT_CITY"]
+            )
+            encoded_image = generate_qrcode_base64(payload)
+            return jsonify(
+                payload=payload,
+                image=f"data:image/png;base64,{encoded_image}",
+                key=current_app.config["PIX_KEY"],
+                amount=money(amount_cents),
+            )
+    except StaticPixPolicyError:
+        current_app.logger.warning("Política do Pix legado indisponível; acesso bloqueado.")
+        return jsonify(error="Pagamento Pix temporariamente indisponível."), 503
     except Exception as exc:
         current_app.logger.error(f"Erro ao gerar QR Code de Pix: {exc}")
         return jsonify(error="Erro interno ao gerar o QR Code de Pix."), 500
