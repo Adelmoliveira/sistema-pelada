@@ -156,6 +156,44 @@ class ClosureTest(bar.BarInstallmentPaymentsTest):
         self.db.commit()
         self.assertEqual(self.run_closure()['status'],'retryable')
 
+    def test_cancellation_after_account_switch_uses_historical_credentials(self):
+        service, old_account = self.provider_service(managed=True)
+        self.db.execute(
+            'UPDATE bar_installment_payment_attempts SET provider_account_id=?',
+            (old_account,),
+        )
+        self.db.commit()
+        actor = self.db.execute(
+            "SELECT id FROM users WHERE role='manager' ORDER BY id LIMIT 1"
+        ).fetchone()[0]
+        new_account = service.create_account(
+            display_name='Conta Nova', access_token='new-active-token',
+            webhook_secret='new-webhook', actor_user_id=actor,
+        )
+        service.record_identity_validation(
+            new_account, actor_user_id=actor, success=True,
+            provider_user_id='new-provider-id',
+        )
+        service.record_webhook_verification(new_account, actor_user_id=actor, success=True)
+        service.record_operational_test(new_account, actor_user_id=actor, success=True)
+        service.activate_account(new_account, actor_user_id=actor)
+        self.request()
+
+        observed_tokens = []
+        def remote(token, order_id):
+            observed_tokens.append(token)
+            row = self.db.execute(
+                'SELECT external_reference FROM bar_installment_payment_attempts WHERE mercado_pago_order_id=?',
+                (order_id,),
+            ).fetchone()
+            return dict(id=order_id, external_reference=row[0], status='canceled')
+
+        with patch('src.services.pix_checkout_closures.get_order', side_effect=remote):
+            result = process_closure(self.db, self.sale_id, service)
+        self.assertEqual(result['status'], 'completed')
+        self.assertTrue(observed_tokens)
+        self.assertEqual(set(observed_tokens), {'managed-installment-token'})
+
 
 # Remove inherited test methods: regressions run separately against original fixtures.
 for name in dir(bar.BarInstallmentPaymentsTest):

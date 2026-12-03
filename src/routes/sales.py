@@ -8,6 +8,7 @@ from src.services.bar_installment_reconciliation import (
 )
 import uuid
 import json
+from decimal import Decimal, InvalidOperation
 from datetime import date, datetime, timedelta
 from flask import Blueprint, render_template, request, redirect, url_for, flash, g, jsonify, current_app, send_file
 from itsdangerous import BadData, URLSafeTimedSerializer
@@ -17,9 +18,25 @@ from src.utils import alphabetical_key, money, datetime_iso, brdate, local_today
 from src.services.pix import pix_payload, generate_qrcode_base64
 from src.services.mercadopago import (
     MercadoPagoError,
+    MercadoPagoConnectionError,
     create_pix_order,
     get_order,
     validate_webhook_signature,
+)
+from src.services.payment_provider_accounts import (
+    PaymentProviderAccountError,
+    PaymentProviderAccountService,
+)
+from src.services.mercadopago_webhook import (
+    WebhookCandidateAmbiguous,
+    WebhookCandidateNotFound,
+    resolve_authenticated_charge,
+    select_candidate,
+)
+from src.services.static_pix_policy import (
+    StaticPixPolicyError,
+    legacy_static_pix_disclosure_guard,
+    legacy_static_pix_blocked,
 )
 from src.services.stock_alerts import notify_low_stock
 from src.services.bar_credits import (
@@ -50,6 +67,18 @@ from src.services.sale_payment_parts import (
 from src.catalog import SPORTS_MATERIAL_CATEGORY
 
 bp = Blueprint("sales", __name__)
+
+
+@bp.after_request
+def no_store_pix_responses(response):
+    if request.endpoint in {
+        "sales.pix_qrcode",
+        "sales.mercadopago_create_order",
+        "sales.mercadopago_order_status",
+    }:
+        response.headers["Cache-Control"] = "no-store, private"
+        response.headers["Pragma"] = "no-cache"
+    return response
 PIX_TOKEN_MAX_AGE = 60 * 60
 SPORTS_FULFILLMENT_TRANSITIONS = {
     ("ready", "reserved"): "delivered",
@@ -137,12 +166,75 @@ def mercadopago_config():
     )
 
 def mercadopago_enabled():
+    if not current_app.config.get("EXTERNAL_PAYMENTS_ENABLED", True):
+        return False
+    try:
+        if legacy_static_pix_blocked(get_db()):
+            return True
+    except StaticPixPolicyError:
+        # Prefer the dynamic path, which will fail closed in the resolver.
+        return True
     access_token, _ = mercadopago_config()
     return bool(access_token and current_app.config.get("MERCADOPAGO_WEBHOOK_SECRET"))
 
 def order_payment_id(order):
     payments = (order.get("transactions") or {}).get("payments") or []
     return str(payments[0].get("id")) if payments and payments[0].get("id") else None
+
+
+def _payment_provider_accounts(db):
+    return PaymentProviderAccountService.from_config(db, current_app.config)
+
+
+def _pix_order_qr(order):
+    payments = (order.get("transactions") or {}).get("payments") or []
+    method = (payments[0].get("payment_method") or {}) if payments else {}
+    return method.get("qr_code")
+
+
+def _sale_pix_response(sale_id, order, amount_cents):
+    qr_data = _pix_order_qr(order)
+    if not order.get("id") or not qr_data:
+        raise MercadoPagoError("O Mercado Pago não retornou o QR Code Pix.")
+    return jsonify(
+        sale_id=sale_id,
+        order_id=order["id"],
+        payload=qr_data,
+        image=f"data:image/png;base64,{generate_qrcode_base64(qr_data)}",
+        amount=money(amount_cents),
+        status="pending",
+        status_url=url_for("sales.mercadopago_order_status", sale_id=sale_id),
+    )
+
+
+def _recover_sale_pix(db, sale, amount_cents, payer_email):
+    resolved = _payment_provider_accounts(db).resolve_for_existing_charge(
+        sale["provider_account_id"]
+    )
+    if sale["mercadopago_order_id"]:
+        order = get_order(resolved.access_token, sale["mercadopago_order_id"])
+    else:
+        order = create_pix_order(
+            resolved.access_token,
+            sale["external_reference"],
+            amount_cents,
+            sale["idempotency_key"],
+            payer_email,
+        )
+    if order.get("external_reference") not in (None, sale["external_reference"]):
+        raise MercadoPagoError("A cobrança recuperada não corresponde à venda.")
+    qr_data = _pix_order_qr(order)
+    if not order.get("id") or not qr_data:
+        raise MercadoPagoError("O Mercado Pago não retornou o QR Code Pix.")
+    with db:
+        db.execute(
+            """UPDATE sales SET mercadopago_order_id=COALESCE(mercadopago_order_id,?),
+               mercadopago_payment_id=COALESCE(mercadopago_payment_id,?),
+               payment_status=CASE WHEN payment_status='creating' THEN 'pending' ELSE payment_status END
+               WHERE id=?""",
+            (order["id"], order_payment_id(order), sale["id"]),
+        )
+    return _sale_pix_response(sale["id"], order, amount_cents)
 
 def restore_reserved_stock(db, sale_id):
     if bar_withdrawal_allowed(db, sale_id) or installment_withdrawal_allowed(db, sale_id):
@@ -185,9 +277,12 @@ def apply_mercadopago_status(db, sale, order):
     payment_id = order_payment_id(order)
     paid_amount = order.get("total_paid_amount") or order.get("total_amount") or "0"
     try:
-        paid_cents = round(float(paid_amount) * 100)
-    except (TypeError, ValueError):
-        paid_cents = 0
+        amount = Decimal(str(paid_amount)) * 100
+        if not amount.is_finite() or amount != amount.to_integral_value():
+            raise ValueError("Valor monetário inválido.")
+        paid_cents = int(amount)
+    except (InvalidOperation, TypeError, ValueError) as exc:
+        raise ValueError("Valor recebido inválido.") from exc
 
     reservation = db.execute(
         "SELECT amount_cents,status,expires_at FROM bar_credit_reservations WHERE sale_id=?",
@@ -1557,21 +1652,23 @@ def sports_installment_checkout():
         return jsonify(error='Peladeiro não vinculado.'),403
     if not current_app.config.get('EXTERNAL_PAYMENTS_ENABLED',True):
         return jsonify(error='Pix indisponível neste ambiente.'),403
-    access_token,_=mercadopago_config()
-    if not access_token:
-        return jsonify(error='Mercado Pago não configurado.'),503
     body=request.get_json(silent=True) or {}
     db=get_db()
     try:
         sale_id=create_checkout(db,g.user['player_id'],body.get('items'),body.get('idempotency_key'),body.get('notes',''))
         first=db.execute("""SELECT i.*,p.sale_id FROM sports_installments i JOIN sports_installment_plans p ON p.id=i.plan_id
                            WHERE p.sale_id=? AND i.installment_number=1""",(sale_id,)).fetchone()
-        attempt=None if first['status']=='paid' else create_installment_payment_attempt(db,first['id'],access_token,player_id=g.user['player_id'])
+        attempt=None if first['status']=='paid' else create_installment_payment_attempt(
+            db, first['id'], player_id=g.user['player_id'],
+            provider_accounts=_payment_provider_accounts(db),
+        )
         return jsonify(_client_pix_response(db,first,attempt))
     except (ValueError,TypeError,AttributeError) as exc:
         return jsonify(error=str(exc)),409
     except MercadoPagoError:
         return jsonify(error='Cobrança não concluída. Sua compra está em Minhas Compras; tente novamente por lá.'),502
+    except PaymentProviderAccountError:
+        return jsonify(error='A conta recebedora está indisponível.'),503
 
 
 @bp.get('/material-esportivo/parcelas/<int:installment_id>/status')
@@ -1584,17 +1681,19 @@ def sports_installment_status(installment_id):
     attempts=db.execute("""SELECT * FROM sports_installment_payment_attempts WHERE installment_id=?
                           AND status IN ('creating','pending') ORDER BY id""",(installment_id,)).fetchall()
     if installment['status']=='pending':
-        access_token,_=mercadopago_config()
-        if access_token and current_app.config.get('EXTERNAL_PAYMENTS_ENABLED',True):
+        if current_app.config.get('EXTERNAL_PAYMENTS_ENABLED',True):
             try:
                 for attempt in attempts:
                     if attempt['mercado_pago_order_id']:
-                        order=get_order(access_token,attempt['mercado_pago_order_id'])
+                        resolved = _payment_provider_accounts(db).resolve_for_existing_charge(
+                            attempt['provider_account_id']
+                        )
+                        order=get_order(resolved.access_token,attempt['mercado_pago_order_id'])
                         matched=find_installment_attempt(db,order)
                         if not matched or matched['id'] != attempt['id']:
                             raise ValueError('Cobrança incompatível com a parcela.')
                         reconcile_installment_order(db,order)
-            except (MercadoPagoError,ValueError):
+            except (MercadoPagoError,PaymentProviderAccountError,ValueError):
                 return jsonify(error='Não foi possível confirmar o pagamento. Tente novamente.'),502
     installment=_client_installment_access(db,installment_id)
     return jsonify(_client_pix_response(db,installment))
@@ -1607,9 +1706,6 @@ def create_sports_installment_pix(installment_id):
 
     if not current_app.config.get("EXTERNAL_PAYMENTS_ENABLED", True):
         return jsonify(error="Pagamento Pix indisponível neste ambiente."), 403
-    access_token, _ = mercadopago_config()
-    if not access_token:
-        return jsonify(error="Mercado Pago não configurado."), 503
     if g.user["role"] == "client" and not g.user["player_id"]:
         return jsonify(error="Usuário sem peladeiro vinculado."), 403
     if g.user["role"] == "client" and not _client_installment_access(get_db(), installment_id):
@@ -1619,14 +1715,17 @@ def create_sports_installment_pix(installment_id):
         return jsonify(error="Solicitação inválida."), 400
     try:
         attempt = create_installment_payment_attempt(
-            get_db(), installment_id, access_token,
-            request.headers.get("X-Idempotency-Key") or body.get("idempotency_key"),
+            get_db(), installment_id,
+            idempotency_key=request.headers.get("X-Idempotency-Key") or body.get("idempotency_key"),
             player_id=g.user["player_id"] if g.user["role"] == "client" else None,
+            provider_accounts=_payment_provider_accounts(get_db()),
         )
     except ValueError as exc:
         return jsonify(error=str(exc)), 409
     except MercadoPagoError as exc:
         return jsonify(error=str(exc)), 502
+    except PaymentProviderAccountError:
+        return jsonify(error="A conta recebedora está indisponível."), 503
     if g.user["role"] == "client":
         return jsonify(_client_pix_response(get_db(), _client_installment_access(get_db(), installment_id), attempt)), 202 if attempt["status"] == "creating" else 200
     return jsonify(attempt=attempt), 202 if attempt["status"] == "creating" else 200
@@ -1658,8 +1757,6 @@ def bar_installment_checkout():
     from src.services.bar_installment_client import create_checkout
     from src.services.bar_installment_payments import create_installment_payment_attempt
     if not current_app.config.get('EXTERNAL_PAYMENTS_ENABLED',True): return jsonify(error='Pix indisponível neste ambiente.'),403
-    token,_=mercadopago_config()
-    if not token: return jsonify(error='Mercado Pago não configurado.'),503
     body=request.get_json(silent=True) or {}
     if not isinstance(body,dict) or body.get('event_id') or body.get('department','bar')!='bar': return jsonify(error='Checkout inválido.'),400
     try:
@@ -1668,10 +1765,14 @@ def bar_installment_checkout():
         first=db.execute('SELECT i.id FROM bar_installments i JOIN bar_installment_plans p ON p.id=i.plan_id WHERE p.sale_id=? AND i.installment_number=1',(sale_id,)).fetchone()
         installment=_bar_installment_access(db,first['id'])
         if installment['status']=='paid': return jsonify(_bar_pix_response(db,installment))
-        attempt=create_installment_payment_attempt(db,first['id'],token,player_id=g.user['player_id'])
+        attempt=create_installment_payment_attempt(
+            db, first['id'], player_id=g.user['player_id'],
+            provider_accounts=_payment_provider_accounts(db),
+        )
         return jsonify(_bar_pix_response(db,_bar_installment_access(db,first['id']),attempt)),202 if attempt['status']=='creating' else 200
     except ValueError as exc: return jsonify(error=str(exc)),409
     except MercadoPagoError: return jsonify(error='Compra registrada. Tente pagar em Minhas Compras.'),502
+    except PaymentProviderAccountError: return jsonify(error='A conta recebedora está indisponível.'),503
 
 
 def _bar_installment_access(db, installment_id):
@@ -1692,21 +1793,21 @@ def create_bar_installment_pix(installment_id):
     db = get_db()
     if not _bar_installment_access(db, installment_id):
         return jsonify(error='Parcela não encontrada.'), 404
-    token, _ = mercadopago_config()
-    if not token:
-        return jsonify(error='Mercado Pago não configurado.'), 503
     body = request.get_json(silent=True) or {}
     if not isinstance(body, dict):
         return jsonify(error='Solicitação inválida.'), 400
     try:
-        attempt = create_installment_payment_attempt(db, installment_id, token,
-            request.headers.get('X-Idempotency-Key') or body.get('idempotency_key'),
-            player_id=g.user['player_id'] if g.user['role'] == 'client' else None)
+        attempt = create_installment_payment_attempt(db, installment_id,
+            idempotency_key=request.headers.get('X-Idempotency-Key') or body.get('idempotency_key'),
+            player_id=g.user['player_id'] if g.user['role'] == 'client' else None,
+            provider_accounts=_payment_provider_accounts(db))
         return jsonify(_bar_pix_response(db, _bar_installment_access(db, installment_id), attempt)), 202 if attempt['status'] == 'creating' else 200
     except ValueError as exc:
         return jsonify(error=str(exc)), 409
     except MercadoPagoError:
         return jsonify(error='Não foi possível gerar a cobrança.'), 502
+    except PaymentProviderAccountError:
+        return jsonify(error='A conta recebedora está indisponível.'), 503
 
 
 @bp.get('/bar/parcelas/<int:installment_id>/status')
@@ -1716,19 +1817,21 @@ def bar_installment_status(installment_id):
     installment = _bar_installment_access(db, installment_id)
     if not installment:
         return jsonify(error='Parcela não encontrada.'), 404
-    token, _ = mercadopago_config()
-    if installment['status'] == 'pending' and token and current_app.config.get('EXTERNAL_PAYMENTS_ENABLED', True):
+    if installment['status'] == 'pending' and current_app.config.get('EXTERNAL_PAYMENTS_ENABLED', True):
         attempts = db.execute("SELECT * FROM bar_installment_payment_attempts WHERE installment_id=? AND status IN ('creating','pending') ORDER BY id",
                               (installment_id,)).fetchall()
         try:
             for attempt in attempts:
                 if attempt['mercado_pago_order_id']:
-                    order = get_order(token, attempt['mercado_pago_order_id'])
+                    resolved = _payment_provider_accounts(db).resolve_for_existing_charge(
+                        attempt['provider_account_id']
+                    )
+                    order = get_order(resolved.access_token, attempt['mercado_pago_order_id'])
                     matched = find_bar_attempt(db, order)
                     if not matched or matched['id'] != attempt['id']:
                         raise ValueError('Cobrança incompatível com a parcela.')
                     reconcile_bar_order(db, order)
-        except (MercadoPagoError, ValueError):
+        except (MercadoPagoError, PaymentProviderAccountError, ValueError):
             return jsonify(error='Não foi possível confirmar o pagamento.'), 502
     return jsonify(_bar_pix_response(db, _bar_installment_access(db, installment_id)))
 
@@ -1743,7 +1846,8 @@ def start_sports_backorder_payment(sale_item_id):
     db = get_db()
     item = db.execute(
         """SELECT d.fulfillment_status,d.order_mode,si.sale_id,si.quantity,s.player_id,s.total_cents,
-                  s.paid,s.payment_status,p.email
+                  s.paid,s.payment_status,s.payment_method,s.mercadopago_order_id,
+                  s.external_reference,s.idempotency_key,s.provider_account_id,p.email
            FROM sports_sale_item_details d JOIN sale_items si ON si.id=d.sale_item_id
            JOIN sales s ON s.id=si.sale_id JOIN players p ON p.id=s.player_id
            WHERE d.sale_item_id=?""", (sale_item_id,),
@@ -1770,24 +1874,56 @@ def start_sports_backorder_payment(sale_item_id):
         return jsonify(ok=True, paid=False, sale_id=sale_id, status="pending_cash")
     if not current_app.config.get("EXTERNAL_PAYMENTS_ENABLED", True):
         return jsonify(error="Pagamento Pix indisponível na homologação."), 403
-    access_token, _ = mercadopago_config()
-    if not access_token or "@" not in str(item["email"] or ""):
+    if "@" not in str(item["email"] or ""):
         return jsonify(error="Pix indisponível ou peladeiro sem e-mail válido."), 503
-    external_reference = f"sports_backorder_{sale_id}_{uuid.uuid4().hex}"
-    idempotency_key = str(uuid.uuid4())
     try:
-        order = create_pix_order(access_token, external_reference, item["total_cents"], idempotency_key, item["email"])
+        if (item["payment_method"] == "Pix" and item["payment_status"] in {"creating", "pending"}
+                and item["external_reference"] and item["idempotency_key"]):
+            current = db.execute("SELECT * FROM sales WHERE id=?", (sale_id,)).fetchone()
+            return _recover_sale_pix(db, current, item["total_cents"], item["email"])
+
+        # Bind the receiver under the resolver's activation lock before making
+        # the durable financial intent visible. No database lock spans the API call.
+        resolved = _payment_provider_accounts(db).bind_new_charge("sale", sale_id)
+        external_reference = f"sports_backorder_{sale_id}_{uuid.uuid4().hex}"
+        idempotency_key = str(uuid.uuid4())
+        with db:
+            updated = db.execute(
+                """UPDATE sales SET payment_method='Pix',payment_status='creating',
+                          external_reference=?,idempotency_key=?
+                   WHERE id=? AND paid=0 AND external_reference IS NULL
+                     AND mercadopago_order_id IS NULL""",
+                (external_reference, idempotency_key, sale_id),
+            )
+        if updated.rowcount != 1:
+            current = db.execute("SELECT * FROM sales WHERE id=?", (sale_id,)).fetchone()
+            if (current and current["payment_method"] == "Pix"
+                    and current["payment_status"] in {"creating", "pending"}
+                    and current["external_reference"] and current["idempotency_key"]):
+                return _recover_sale_pix(db, current, current["total_cents"], item["email"])
+            return jsonify(error="O estado do pagamento mudou. Atualize a página."), 409
+
+        order = create_pix_order(
+            resolved.access_token, external_reference, item["total_cents"],
+            idempotency_key, item["email"],
+        )
         payments = (order.get("transactions") or {}).get("payments") or []
         qr_data = ((payments[0].get("payment_method") or {}).get("qr_code") if payments else None)
         if not order.get("id") or not qr_data:
             raise MercadoPagoError("O Mercado Pago não retornou o QR Code Pix.")
-        db.execute("""UPDATE sales SET payment_method='Pix',payment_status='pending',external_reference=?,idempotency_key=?,
-                   mercadopago_order_id=?,mercadopago_payment_id=? WHERE id=? AND paid=0""",
-                   (external_reference, idempotency_key, order["id"], order_payment_id(order), sale_id))
-        db.commit()
+        with db:
+            db.execute(
+                """UPDATE sales SET payment_status='pending',mercadopago_order_id=?,
+                          mercadopago_payment_id=?
+                   WHERE id=? AND paid=0 AND payment_status='creating'""",
+                (order["id"], order_payment_id(order), sale_id),
+            )
         return jsonify(ok=True, sale_id=sale_id, status="pending", payload=qr_data,
                        image=f"data:image/png;base64,{generate_qrcode_base64(qr_data)}",
                        status_url=url_for("sales.mercadopago_order_status", sale_id=sale_id))
+    except (PaymentProviderAccountError, MercadoPagoConnectionError) as exc:
+        current_app.logger.warning("Cobrança da encomenda esportiva %s permanece recuperável: %s", sale_id, exc)
+        return jsonify(error="A criação ficou pendente. Tente novamente para recuperar a mesma cobrança."), 502
     except Exception as exc:
         current_app.logger.error("Erro ao cobrar encomenda esportiva %s: %s", sale_id, exc)
         return jsonify(error=str(exc) if isinstance(exc, MercadoPagoError) else "Não foi possível criar a cobrança Pix."), 502
@@ -2583,19 +2719,29 @@ def pix_qrcode():
         return jsonify(error="Selecione produtos para gerar um Pix com valor válido."), 400
     
     try:
-        payload = pix_payload(
-            amount_cents,
-            current_app.config["PIX_KEY"],
-            current_app.config["PIX_MERCHANT_NAME"],
-            current_app.config["PIX_MERCHANT_CITY"]
-        )
-        encoded_image = generate_qrcode_base64(payload)
-        return jsonify(
-            payload=payload,
-            image=f"data:image/png;base64,{encoded_image}",
-            key=current_app.config["PIX_KEY"],
-            amount=money(amount_cents),
-        )
+        with legacy_static_pix_disclosure_guard(get_db()) as blocked:
+            if blocked:
+                return jsonify(
+                    error="O Pix manual legado foi desativado. Utilize as opções de pagamento do sistema."
+                ), 410
+            if not current_app.config.get("PIX_KEY"):
+                return jsonify(error="O Pix manual não está configurado."), 503
+            payload = pix_payload(
+                amount_cents,
+                current_app.config["PIX_KEY"],
+                current_app.config["PIX_MERCHANT_NAME"],
+                current_app.config["PIX_MERCHANT_CITY"]
+            )
+            encoded_image = generate_qrcode_base64(payload)
+            return jsonify(
+                payload=payload,
+                image=f"data:image/png;base64,{encoded_image}",
+                key=current_app.config["PIX_KEY"],
+                amount=money(amount_cents),
+            )
+    except StaticPixPolicyError:
+        current_app.logger.warning("Política do Pix legado indisponível; acesso bloqueado.")
+        return jsonify(error="Pagamento Pix temporariamente indisponível."), 503
     except Exception as exc:
         current_app.logger.error(f"Erro ao gerar QR Code de Pix: {exc}")
         return jsonify(error="Erro interno ao gerar o QR Code de Pix."), 500
@@ -2610,10 +2756,6 @@ def mercadopago_create_order():
     sports_mode = body.get("department") == "sports" or any(
             item.get("department") == "sports" or item.get("variant_id")
             for item in body.get("items") or [])
-    access_token, _ = mercadopago_config()
-    if not access_token:
-        return jsonify(error="A integração com Mercado Pago ainda não foi configurada."), 503
-
     try:
         event_id = int(body.get("event_id") or 0) or None
         guest_name = str(body.get("guest_name") or "").strip()
@@ -2717,8 +2859,46 @@ def mercadopago_create_order():
     credit_amount = min(available_credit_balance(db, player_id), total_cents) if use_bar_credit else 0
     external_cents = total_cents - credit_amount
     full_credit = credit_amount == total_cents and credit_amount > 0
+    idempotency_key = str(
+        request.headers.get("Idempotency-Key")
+        or body.get("idempotency_key")
+        or uuid.uuid4()
+    ).strip()[:120]
+    existing = db.execute(
+        """SELECT * FROM sales WHERE idempotency_key=?
+           AND ((player_id=? AND ? IS NOT NULL) OR
+                (event_id=? AND ? IS NOT NULL AND guest_name=?))
+           ORDER BY id DESC LIMIT 1""",
+        (idempotency_key, player_id, player_id, event_id, event_id, guest_name),
+    ).fetchone()
+    if existing:
+        if int(existing["total_cents"]) != int(total_cents):
+            return jsonify(error="A chave idempotente pertence a outra venda."), 409
+        if existing["payment_status"] == "approved":
+            return jsonify(
+                sale_id=existing["id"], status="approved", paid=True,
+                status_url=url_for("sales.receipt", sale_id=existing["id"]),
+            ), 200
+        if existing["payment_status"] not in {"creating", "pending"}:
+            return jsonify(error="Esta tentativa de venda já foi encerrada."), 409
+        pix_part = db.execute(
+            "SELECT amount_cents FROM sale_payment_parts WHERE sale_id=? AND method='Pix'",
+            (existing["id"],),
+        ).fetchone()
+        recovery_amount = (
+            int(pix_part["amount_cents"])
+            if pix_part is not None
+            else int(existing["total_cents"])
+        )
+        try:
+            return _recover_sale_pix(db, existing, recovery_amount, payer_email), 200
+        except (MercadoPagoError, PaymentProviderAccountError):
+            return jsonify(
+                error="Não foi possível recuperar a cobrança existente.",
+                sale_id=existing["id"],
+                status_url=url_for("sales.mercadopago_order_status", sale_id=existing["id"]),
+            ), 502
     external_reference = f"evento_{uuid.uuid4().hex}" if event_id else f"pelada_{uuid.uuid4().hex}"
-    idempotency_key = str(uuid.uuid4())
     try:
         with db:
             sale_cursor = db.execute(
@@ -2806,7 +2986,8 @@ def mercadopago_create_order():
         ), 201
 
     try:
-        order = create_pix_order(access_token, external_reference, external_cents, idempotency_key, payer_email)
+        resolved = _payment_provider_accounts(db).bind_new_charge("sale", sale_id)
+        order = create_pix_order(resolved.access_token, external_reference, external_cents, idempotency_key, payer_email)
         order_id = order.get("id")
         payments = (order.get("transactions") or {}).get("payments") or []
         payment_method = (payments[0].get("payment_method") or {}) if payments else {}
@@ -2825,16 +3006,13 @@ def mercadopago_create_order():
                 )
         if not sports_mode:
             notify_low_stock(db, requested.keys())
-        encoded_image = generate_qrcode_base64(qr_data)
+        return _sale_pix_response(sale_id, order, external_cents), 201
+    except MercadoPagoConnectionError:
         return jsonify(
+            error="A criação ficou pendente. Tente novamente para recuperar a mesma cobrança.",
             sale_id=sale_id,
-            order_id=order_id,
-            payload=qr_data,
-            image=f"data:image/png;base64,{encoded_image}",
-            amount=money(external_cents),
-            status="pending",
             status_url=url_for("sales.mercadopago_order_status", sale_id=sale_id),
-        ), 201
+        ), 502
     except Exception as exc:
         current_app.logger.error(f"Erro ao criar order Mercado Pago: {exc}")
         with db:
@@ -2856,18 +3034,22 @@ def mercadopago_create_order():
 def mercadopago_order_status(sale_id):
     if not require_pix_access_token():
         return jsonify(error="A autorização do Pix expirou. Recarregue a página."), 401
-    access_token, _ = mercadopago_config()
     db = get_db()
     sale = db.execute("SELECT * FROM sales WHERE id=? AND payment_method='Pix'", (sale_id,)).fetchone()
     if not sale:
         return jsonify(error="Cobrança não encontrada."), 404
     if has_bar_plan(db, sale_id):
         return jsonify(error='Consulte o pagamento pela parcela do Pix em 2x.'), 409
-    if sale["payment_status"] == "pending" and sale["mercadopago_order_id"] and access_token:
+    if sale["payment_status"] == "pending" and sale["mercadopago_order_id"]:
         try:
-            order = get_order(access_token, sale["mercadopago_order_id"])
+            resolved = _payment_provider_accounts(db).resolve_for_existing_charge(
+                sale["provider_account_id"]
+            )
+            order = get_order(resolved.access_token, sale["mercadopago_order_id"])
             apply_mercadopago_status(db, sale, order)
             sale = db.execute("SELECT * FROM sales WHERE id=?", (sale_id,)).fetchone()
+        except PaymentProviderAccountError:
+            return jsonify(error="A conta recebedora da cobrança está indisponível."), 503
         except MercadoPagoError as exc:
             current_app.logger.warning(f"Falha ao consultar order {sale['mercadopago_order_id']}: {exc}")
     return jsonify(status=sale["payment_status"], paid=bool(sale["paid"]), sale_id=sale_id)
@@ -2877,83 +3059,91 @@ def mercadopago_webhook():
     payload = request.get_json(silent=True) or {}
     notification_data = payload.get("data") or {}
     data_id = request.args.get("data.id") or notification_data.get("id")
-    secret = current_app.config.get("MERCADOPAGO_WEBHOOK_SECRET")
+
+    if notification_data.get("type") not in (None, "online"):
+        if not validate_webhook_signature(
+            request.headers.get("X-Signature", ""),
+            request.headers.get("X-Request-Id", ""),
+            str(data_id or ""),
+            current_app.config.get("MERCADOPAGO_WEBHOOK_SECRET"),
+        ):
+            return "", 401
+        return "", 200
+
+    db = get_db()
+    resolver = _payment_provider_accounts(db)
+    try:
+        candidate_account_id = select_candidate(db, payload, str(data_id or ""))
+        resolved = resolver.resolve_for_existing_charge(candidate_account_id)
+    except WebhookCandidateAmbiguous:
+        return "", 409
+    except (WebhookCandidateNotFound, PaymentProviderAccountError):
+        return "", 503
+
     if not validate_webhook_signature(
         request.headers.get("X-Signature", ""),
         request.headers.get("X-Request-Id", ""),
         str(data_id or ""),
-        secret,
+        resolved.webhook_secret,
     ):
         return "", 401
 
-    # A aplicação processa somente orders do Pix online. O simulador do painel
-    # envia uma order genérica do Point (`type=point`) com ID fictício; depois
-    # de validar a assinatura, basta confirmar o recebimento desse evento.
-    if notification_data.get("type") not in (None, "online"):
-        return "", 200
+    signed_receiver_id = str(payload.get("user_id") or "")
+    if candidate_account_id is not None and signed_receiver_id:
+        account = db.execute(
+            """SELECT provider_user_id FROM payment_provider_accounts
+               WHERE id=? AND provider='mercadopago'""",
+            (candidate_account_id,),
+        ).fetchone()
+        if not account or str(account["provider_user_id"] or "") != signed_receiver_id:
+            return "", 409
 
     try:
-        db = get_db()
-        installment_order = dict(notification_data)
-        installment_order['id'] = str(data_id or '')
-        bar_attempt = find_bar_attempt(db, installment_order)
-        if bar_attempt:
-            access_token, _ = mercadopago_config()
-            if not access_token:
-                return '', 503
-            order = get_order(access_token, str(data_id or bar_attempt['mercado_pago_order_id']))
-            confirmed = find_bar_attempt(db, order)
-            if not confirmed or confirmed['id'] != bar_attempt['id']:
-                raise ValueError('A consulta retornou outra tentativa Bar.')
-            reconcile_bar_order(db, order)
-            return '', 200
-        attempt = find_installment_attempt(db, installment_order)
-        if attempt:
-            # Financial confirmation always uses the authenticated provider response.
-            access_token, _ = mercadopago_config()
-            if not access_token:
-                return "", 503
-            order = get_order(access_token, str(data_id or attempt['mercado_pago_order_id']))
-            confirmed_attempt = find_installment_attempt(db, order)
-            if not confirmed_attempt or confirmed_attempt['id'] != attempt['id']:
-                raise ValueError("A consulta retornou outra tentativa Pix.")
-            reconcile_installment_order(db, order)
-            return "", 200
-        sale = db.execute(
-            "SELECT * FROM sales WHERE mercadopago_order_id=? OR external_reference=?",
-            (str(data_id or ""), notification_data.get("external_reference")),
-        ).fetchone()
-        if not sale:
-            topup = db.execute(
-                "SELECT * FROM bar_credit_topups WHERE mercadopago_order_id=? OR external_reference=?",
-                (str(data_id or ""), notification_data.get("external_reference")),
-            ).fetchone()
-            if topup:
-                order = notification_data
-                if not order.get("status"):
-                    access_token, _ = mercadopago_config()
-                    if not access_token:
-                        return "", 503
-                    order = get_order(access_token, str(data_id))
-                if order.get("status") == "processed" and order.get("status_detail") == "accredited":
-                    with db:
-                        approve_topup(db, topup, order_payment_id(order))
-                elif order.get("status") in ("expired", "canceled"):
-                    db.execute("UPDATE bar_credit_topups SET payment_status=? WHERE id=? AND paid=0", (order["status"], topup["id"]))
-                    db.commit()
-                return "", 200
-            # O simulador usa IDs fictícios. Uma notificação válida, mas sem uma
-            # cobrança local correspondente, deve apenas ser reconhecida.
-            return "", 200
+        order = get_order(resolved.access_token, str(data_id or ""))
+        charge = resolve_authenticated_charge(db, order, candidate_account_id)
+        if order.get("currency_id") not in (None, "BRL"):
+            raise ValueError("Moeda da cobrança divergente.")
 
-        order = notification_data
-        if not order.get("status"):
-            access_token, _ = mercadopago_config()
-            if not access_token:
-                return "", 503
-            order = get_order(access_token, str(data_id))
-        apply_mercadopago_status(db, sale, order)
+        if charge.entity == "bar_installment":
+            reconcile_bar_order(db, order)
+        elif charge.entity == "sports_installment":
+            reconcile_installment_order(db, order)
+        elif charge.entity == "credit_topup":
+            topup = db.execute(
+                "SELECT * FROM bar_credit_topups WHERE id=?", (charge.entity_id,)
+            ).fetchone()
+            if order.get("status") == "processed" and order.get("status_detail") == "accredited":
+                try:
+                    amount = Decimal(str(order.get("total_paid_amount"))) * 100
+                    if not amount.is_finite() or amount != amount.to_integral_value():
+                        raise ValueError("Valor inválido.")
+                    paid_cents = int(amount)
+                except (InvalidOperation, TypeError, ValueError) as exc:
+                    raise ValueError("Valor recebido inválido.") from exc
+                if paid_cents != int(topup["amount_cents"]):
+                    raise ValueError("Valor recebido diverge da recarga.")
+                with db:
+                    approve_topup(db, topup, order_payment_id(order))
+            elif order.get("status") in ("expired", "canceled"):
+                with db:
+                    db.execute(
+                        "UPDATE bar_credit_topups SET payment_status=? WHERE id=? AND paid=0",
+                        (order["status"], topup["id"]),
+                    )
+        else:
+            sale = db.execute("SELECT * FROM sales WHERE id=?", (charge.entity_id,)).fetchone()
+            apply_mercadopago_status(db, sale, order)
         return "", 200
+    except MercadoPagoConnectionError:
+        return "", 503
+    except WebhookCandidateAmbiguous as exc:
+        current_app.logger.warning("Webhook Mercado Pago rejeitado por divergência: %s", exc)
+        return "", 409
+    except (WebhookCandidateNotFound, PaymentProviderAccountError):
+        return "", 503
+    except ValueError as exc:
+        current_app.logger.warning("Webhook Mercado Pago rejeitado por divergência: %s", exc)
+        return "", 409
     except Exception as exc:
         current_app.logger.error(f"Erro ao processar webhook Mercado Pago: {exc}")
         return "", 500

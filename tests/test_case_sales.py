@@ -18,7 +18,11 @@ class CaseSalesTest(unittest.TestCase):
         self.login_manager()
         self.previous_config = dict(app.config)
         self.addCleanup(lambda: app.config.update(self.previous_config))
-        app.config.update(EXTERNAL_PAYMENTS_ENABLED=True, APP_ENV='local')
+        app.config.update(
+            EXTERNAL_PAYMENTS_ENABLED=True,
+            APP_ENV='local',
+            PIX_KEY='legacy-test-pix-key',
+        )
         with app.app_context():
             db = get_db()
             db.execute('UPDATE products SET category=?,price_cents=?,units_per_case=24,case_sale_enabled=?,stock=? WHERE id=?', ('Cerveja', price, enabled, stock, self.product_id))

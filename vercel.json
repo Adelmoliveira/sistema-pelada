@@ -24,6 +24,7 @@
   ],
   "git": {
     "deploymentEnabled": {
+      "feat/mercadopago-account-management": false,
       "feat/push-compras-inteligentes-gestores": false,
       "hotfix/cancelamento-parcial-itens-credito": false,
       "test/fix-sports-eligibility-fixture": false

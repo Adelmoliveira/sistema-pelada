@@ -1,6 +1,7 @@
 import re
 import sqlite3
 import unittest
+from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from unittest.mock import patch
@@ -240,20 +241,22 @@ class StockConferenceTest(unittest.TestCase):
         old = re.sub(r'CREATE TABLE IF NOT EXISTS stock_conference_applications \(.*?\);', '', old, flags=re.S)
         with tempfile.TemporaryDirectory() as td:
             path = str(Path(td) / 'legacy.db')
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db, db:
                 db.executescript(old)
                 db.execute("INSERT INTO products(name,category,stock,price_cents) VALUES('Legacy','Bar',20,100)")
                 db.execute("INSERT INTO stock_conferences(conference_month) VALUES('2025-01')")
                 db.execute("INSERT INTO stock_conference_items(conference_id,product_id,expected_stock,physical_stock,difference) VALUES(1,1,20,17,-3)")
             initialize_sqlite_database(path)
             initialize_sqlite_database(path)
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db, db:
                 self.assertEqual(db.execute('SELECT stock,stock_revision FROM products').fetchone(), (20,0))
                 self.assertIsNone(db.execute('SELECT expected_revision FROM stock_conference_items').fetchone()[0])
                 self.assertEqual(db.execute('SELECT COUNT(*) FROM stock_conference_applications').fetchone()[0],0)
                 db.execute('UPDATE products SET stock=19')
                 db.execute('UPDATE products SET stock=20')
                 self.assertEqual(db.execute('SELECT stock_revision FROM products').fetchone()[0],2)
+                self.assertEqual(db.execute('PRAGMA integrity_check').fetchone()[0], 'ok')
+                self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(), [])
 
     def test_database_error_rolls_back_stock_history_and_application(self):
         from src.db import DbWrapper

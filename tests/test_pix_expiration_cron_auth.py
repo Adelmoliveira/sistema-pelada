@@ -42,4 +42,8 @@ class PixExpirationCronAuthTest(unittest.TestCase):
                                        headers={'Authorization':'Bearer controlled-cron-secret'})
         self.assertEqual(response.status_code, 200)
         self.assertNotIn('Location', response.headers)
-        service.assert_called_once_with(database, 'mock-token', '2026-10-05T00:00:00Z')
+        service.assert_called_once()
+        called_db, provider_accounts, cutoff = service.call_args.args
+        self.assertIs(called_db, database)
+        self.assertEqual(cutoff, '2026-10-05T00:00:00Z')
+        self.assertEqual(provider_accounts.environ['MERCADOPAGO_ACCESS_TOKEN'], 'mock-token')

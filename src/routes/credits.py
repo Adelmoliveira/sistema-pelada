@@ -5,7 +5,16 @@ from flask import Blueprint, current_app, g, jsonify, render_template, request, 
 from src.db import get_db
 from src.routes.auth import roles_allowed
 from src.services.bar_credits import PRESET_AMOUNTS_CENTS, adjust_balance, approve_topup, balance, low_balance_threshold, max_topup_amount, refund_topup
-from src.services.mercadopago import MercadoPagoError, create_pix_order, get_order
+from src.services.mercadopago import (
+    MercadoPagoConnectionError,
+    MercadoPagoError,
+    create_pix_order,
+    get_order,
+)
+from src.services.payment_provider_accounts import (
+    PaymentProviderAccountError,
+    PaymentProviderAccountService,
+)
 from src.services.pix import generate_qrcode_base64
 from src.utils import money
 
@@ -19,6 +28,52 @@ def _order_payment_id(order):
 
 def _player_id():
     return int(g.user["player_id"] or 0)
+
+
+def _payment_provider_accounts(db):
+    return PaymentProviderAccountService.from_config(db, current_app.config)
+
+
+def _topup_order_response(topup_id, order, amount_cents):
+    payments = (order.get("transactions") or {}).get("payments") or []
+    payment = payments[0].get("payment_method") if payments else {}
+    payload = payment.get("qr_code") if payment else None
+    if not order.get("id") or not payload:
+        raise MercadoPagoError("O Mercado Pago não retornou o QR Code Pix.")
+    return jsonify(
+        topup_id=topup_id, order_id=order["id"], payload=payload,
+        image=f"data:image/png;base64,{generate_qrcode_base64(payload)}",
+        amount=money(amount_cents),
+        status_url=url_for("credits.status", topup_id=topup_id), status="pending",
+    )
+
+
+def _recover_topup(db, topup, email):
+    resolved = _payment_provider_accounts(db).resolve_for_existing_charge(
+        topup["provider_account_id"]
+    )
+    if topup["mercadopago_order_id"]:
+        order = get_order(resolved.access_token, topup["mercadopago_order_id"])
+    else:
+        order = create_pix_order(
+            resolved.access_token,
+            topup["external_reference"],
+            topup["amount_cents"],
+            topup["idempotency_key"],
+            email,
+        )
+    if order.get("external_reference") not in (None, topup["external_reference"]):
+        raise MercadoPagoError("A cobrança recuperada não corresponde à recarga.")
+    response = _topup_order_response(topup["id"], order, topup["amount_cents"])
+    with db:
+        db.execute(
+            """UPDATE bar_credit_topups
+               SET mercadopago_order_id=COALESCE(mercadopago_order_id,?),
+                   payment_status=CASE WHEN payment_status='creating' THEN 'pending' ELSE payment_status END
+               WHERE id=?""",
+            (order.get("id"), topup["id"]),
+        )
+    return response
 
 
 @bp.get("/")
@@ -163,9 +218,6 @@ def purchase():
         return jsonify(error="Escolha um dos valores disponíveis para recarga."), 400
     if amount_cents > max_topup_amount():
         return jsonify(error="O valor máximo de uma recarga é limitado por segurança."), 400
-    access_token = current_app.config.get("MERCADOPAGO_ACCESS_TOKEN") if current_app.config.get("EXTERNAL_PAYMENTS_ENABLED", True) else None
-    if not access_token:
-        return jsonify(error="A integração com Mercado Pago ainda não foi configurada."), 503
     db = get_db()
     player = db.execute("SELECT id,email FROM players WHERE id=? AND active=1", (_player_id(),)).fetchone()
     email = str(player["email"] or "").strip().lower() if player else ""
@@ -174,11 +226,27 @@ def purchase():
     external_reference = f"credito_{uuid.uuid4().hex}"
     idempotency_key = (request.headers.get("Idempotency-Key") or str(uuid.uuid4())).strip()[:120]
     existing = db.execute(
-        "SELECT id,mercadopago_order_id,payment_status FROM bar_credit_topups WHERE player_id=? AND idempotency_key=?",
+        "SELECT * FROM bar_credit_topups WHERE player_id=? AND idempotency_key=?",
         (player["id"], idempotency_key),
     ).fetchone()
     if existing:
-        return jsonify(error="Esta recarga já foi registrada. Aguarde a confirmação do pagamento."), 409
+        if int(existing["amount_cents"]) != amount_cents:
+            return jsonify(error="A chave idempotente pertence a outra recarga."), 409
+        if existing["paid"]:
+            return jsonify(
+                topup_id=existing["id"], status="approved", paid=True,
+                status_url=url_for("credits.status", topup_id=existing["id"]),
+            ), 200
+        if existing["payment_status"] not in {"creating", "pending"}:
+            return jsonify(error="Esta tentativa de recarga já foi encerrada."), 409
+        try:
+            return _recover_topup(db, existing, email), 200
+        except (MercadoPagoError, PaymentProviderAccountError):
+            return jsonify(
+                error="Não foi possível recuperar a cobrança existente.",
+                topup_id=existing["id"],
+                status_url=url_for("credits.status", topup_id=existing["id"]),
+            ), 502
     cur = db.execute(
         """INSERT INTO bar_credit_topups(player_id,amount_cents,payment_status,external_reference,idempotency_key)
            VALUES(?,?, 'creating',?,?)""",
@@ -187,7 +255,12 @@ def purchase():
     topup_id = cur.lastrowid
     db.commit()
     try:
-        order = create_pix_order(access_token, external_reference, amount_cents, idempotency_key, email)
+        resolved = _payment_provider_accounts(db).bind_new_charge(
+            "credit_topup", topup_id
+        )
+        order = create_pix_order(
+            resolved.access_token, external_reference, amount_cents, idempotency_key, email
+        )
         order_id = order.get("id")
         payments = (order.get("transactions") or {}).get("payments") or []
         payment = payments[0].get("payment_method") if payments else {}
@@ -196,12 +269,13 @@ def purchase():
             raise MercadoPagoError("O Mercado Pago não retornou o QR Code Pix.")
         db.execute("UPDATE bar_credit_topups SET mercadopago_order_id=?,payment_status='pending' WHERE id=?", (order_id, topup_id))
         db.commit()
-        image = generate_qrcode_base64(payload)
+        return _topup_order_response(topup_id, order, amount_cents), 201
+    except MercadoPagoConnectionError:
         return jsonify(
-            topup_id=topup_id, order_id=order_id, payload=payload,
-            image=f"data:image/png;base64,{image}", amount=money(amount_cents),
-            status_url=url_for("credits.status", topup_id=topup_id), status="pending",
-        ), 201
+            error="A criação ficou pendente. Tente novamente para recuperar a mesma cobrança.",
+            topup_id=topup_id,
+            status_url=url_for("credits.status", topup_id=topup_id),
+        ), 502
     except Exception as exc:
         current_app.logger.error("Erro ao criar recarga de créditos: %s", exc)
         db.execute("UPDATE bar_credit_topups SET payment_status='failed' WHERE id=?", (topup_id,))
@@ -216,10 +290,12 @@ def status(topup_id):
     topup = db.execute("SELECT * FROM bar_credit_topups WHERE id=? AND player_id=?", (topup_id, _player_id())).fetchone()
     if not topup:
         return jsonify(error="Recarga não encontrada."), 404
-    access_token = current_app.config.get("MERCADOPAGO_ACCESS_TOKEN") if current_app.config.get("EXTERNAL_PAYMENTS_ENABLED", True) else None
-    if topup["payment_status"] == "pending" and topup["mercadopago_order_id"] and access_token:
+    if topup["payment_status"] == "pending" and topup["mercadopago_order_id"]:
         try:
-            order = get_order(access_token, topup["mercadopago_order_id"])
+            resolved = _payment_provider_accounts(db).resolve_for_existing_charge(
+                topup["provider_account_id"]
+            )
+            order = get_order(resolved.access_token, topup["mercadopago_order_id"])
             if order.get("status") == "processed" and order.get("status_detail") == "accredited":
                 with db:
                         approve_topup(db, topup, _order_payment_id(order), created_by=g.user["id"])
@@ -227,6 +303,8 @@ def status(topup_id):
             elif order.get("status") in ("expired", "canceled"):
                 db.execute("UPDATE bar_credit_topups SET payment_status=? WHERE id=? AND paid=0", (order["status"], topup_id))
                 db.commit()
+        except PaymentProviderAccountError:
+            return jsonify(error="A conta recebedora da cobrança está indisponível."), 503
         except MercadoPagoError as exc:
             current_app.logger.warning("Falha ao consultar recarga %s: %s", topup_id, exc)
     account = balance(db, _player_id())

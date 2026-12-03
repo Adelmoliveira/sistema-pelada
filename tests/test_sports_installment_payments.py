@@ -10,6 +10,9 @@ import test_sports_installments as fixtures
 from src.services.mercadopago import MercadoPagoError
 from src.services.sports_installments import create_installment_plan
 from src.services.sports_installment_payments import create_installment_payment_attempt
+from src.db import ensure_payment_provider_schema_sqlite
+from src.services.payment_provider_accounts import PaymentProviderAccountService
+from src.services.payment_provider_crypto import generate_key
 
 
 class InstallmentPaymentsTest(unittest.TestCase):
@@ -17,6 +20,7 @@ class InstallmentPaymentsTest(unittest.TestCase):
     sale = fixtures.SportsInstallmentsTest.sale
 
     def setup_plan(self):
+        ensure_payment_provider_schema_sqlite(self.db.conn)
         sale_id=self.sale()
         player_id=self.db.execute("INSERT INTO players(name,email) VALUES('Cliente','client@example.com')").lastrowid
         self.db.execute('UPDATE sales SET player_id=? WHERE id=?',(player_id,sale_id))
@@ -209,6 +213,40 @@ class InstallmentPaymentsTest(unittest.TestCase):
         self.assertEqual(webhook.status_code,200)
         reconcile.assert_not_called()
         self.assertEqual(self.snapshot(),before)
+
+    def test_managed_account_is_bound_to_sports_installment_attempt(self):
+        self.setup_plan()
+        actor = self.db.execute(
+            "INSERT INTO users(username,name,password_hash,role) VALUES('sports-provider','Admin','x','manager')"
+        ).lastrowid
+        service = PaymentProviderAccountService(
+            self.db,
+            feature_enabled=True,
+            environ={
+                'MERCADOPAGO_ACCESS_TOKEN': 'legacy-sports-token',
+                'PAYMENT_CREDENTIALS_ENCRYPTION_KEY': generate_key(),
+            },
+        )
+        account_id = service.create_account(
+            display_name='Conta Esportes', access_token='managed-sports-token',
+            webhook_secret='managed-sports-webhook', actor_user_id=actor,
+        )
+        service.record_identity_validation(
+            account_id, actor_user_id=actor, success=True,
+            provider_user_id='sports-provider-id',
+        )
+        service.record_webhook_verification(account_id, actor_user_id=actor, success=True)
+        service.record_operational_test(account_id, actor_user_id=actor, success=True)
+        service.activate_account(account_id, actor_user_id=actor)
+        with patch(
+            'src.services.sports_installment_payments.create_pix_order',
+            return_value=self.order(),
+        ) as api:
+            attempt = create_installment_payment_attempt(
+                self.db, self.installments[0]['id'], provider_accounts=service
+            )
+        self.assertEqual(api.call_args.args[0], 'managed-sports-token')
+        self.assertEqual(attempt['provider_account_id'], account_id)
 
 
 

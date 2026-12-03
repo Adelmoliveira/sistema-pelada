@@ -29,6 +29,7 @@ from src.routes.reports import bp as reports_bp
 from src.routes.football import bp as football_bp
 from src.routes.events import bp as events_bp
 from src.routes.sponsors import bp as sponsors_bp
+from src.routes.payment_provider_accounts import bp as payment_provider_accounts_bp
 
 app = Flask(__name__)
 
@@ -44,12 +45,18 @@ app.config.update(
     DATABASE_URL=os.environ.get("DATABASE_URL") or os.environ.get("SUPABASE_DB_URL"),
     DATABASE=database_path,
     MAX_CONTENT_LENGTH=5 * 1024 * 1024,
-    PIX_KEY=os.environ.get("PIX_KEY", "adelmoliveira@gmail.com"),
+    PIX_KEY=os.environ.get("PIX_KEY"),
     PIX_MERCHANT_NAME=os.environ.get("PIX_MERCHANT_NAME", "PELADEIROS GPCTA"),
     PIX_MERCHANT_CITY=os.environ.get("PIX_MERCHANT_CITY", "SAO PAULO"),
     MERCADOPAGO_ACCESS_TOKEN=os.environ.get("MERCADOPAGO_ACCESS_TOKEN"),
     MERCADOPAGO_POS_ID=os.environ.get("MERCADOPAGO_POS_ID"),
     MERCADOPAGO_WEBHOOK_SECRET=os.environ.get("MERCADOPAGO_WEBHOOK_SECRET"),
+    MERCADOPAGO_ACCOUNT_MANAGEMENT_ENABLED=os.environ.get(
+        "MERCADOPAGO_ACCOUNT_MANAGEMENT_ENABLED", "false"
+    ).strip().lower() in {"1", "true", "yes", "on"},
+    PAYMENT_CREDENTIALS_ENCRYPTION_KEY=os.environ.get(
+        "PAYMENT_CREDENTIALS_ENCRYPTION_KEY"
+    ),
     GMAIL_SMTP_USER=os.environ.get("GMAIL_SMTP_USER"),
     GMAIL_APP_PASSWORD=os.environ.get("GMAIL_APP_PASSWORD"),
     CRON_SECRET=os.environ.get("CRON_SECRET"),
@@ -130,6 +137,7 @@ app.register_blueprint(reports_bp)
 app.register_blueprint(football_bp)
 app.register_blueprint(events_bp)
 app.register_blueprint(sponsors_bp)
+app.register_blueprint(payment_provider_accounts_bp)
 
 
 @app.get("/service-worker.js")
@@ -300,6 +308,7 @@ def inject_user():
     unread_manager_messages = 0
     unread_restock_notifications = 0
     pending_restock_requests = 0
+    can_manage_payment_provider_accounts = False
     user = g.get("user")
     if user:
         try:
@@ -308,6 +317,13 @@ def inject_user():
                 player = db.execute("SELECT name, war_name, thumbnail_data, football_join_date FROM players WHERE id=?", (user["player_id"],)).fetchone()
                 unread_notifications = db.execute("SELECT COUNT(*) AS total FROM push_inbox WHERE player_id=? AND read_at IS NULL", (user["player_id"],)).fetchone()["total"]
             if user["role"] == "manager":
+                from src.services.user_permissions import (
+                    PAYMENT_PROVIDER_ACCOUNTS_ADMIN,
+                    has_permission,
+                )
+                can_manage_payment_provider_accounts = has_permission(
+                    db, user["id"], PAYMENT_PROVIDER_ACCOUNTS_ADMIN
+                )
                 pending_restock_requests = db.execute("SELECT COUNT(*) AS total FROM bar_restock_requests WHERE status='PENDENTE'").fetchone()["total"]
                 unread_manager_messages = db.execute(
                     """SELECT COUNT(*) AS total FROM purchase_alert_messages
@@ -327,8 +343,9 @@ def inject_user():
             unread_manager_messages = 0
             unread_restock_notifications = 0
             pending_restock_requests = 0
+            can_manage_payment_provider_accounts = False
     medals = service_medals(player["football_join_date"]) if player else []
-    return {"current_user": user, "current_player": player, "today_birthdays": today_birthdays, "unread_notifications": unread_notifications, "unread_manager_messages": unread_manager_messages, "unread_restock_notifications": unread_restock_notifications, "pending_restock_requests": pending_restock_requests, "service_medals": medals, "is_homologation": app.config.get("IS_HOMOLOGATION", False)}
+    return {"current_user": user, "current_player": player, "today_birthdays": today_birthdays, "unread_notifications": unread_notifications, "unread_manager_messages": unread_manager_messages, "unread_restock_notifications": unread_restock_notifications, "pending_restock_requests": pending_restock_requests, "service_medals": medals, "is_homologation": app.config.get("IS_HOMOLOGATION", False), "can_manage_payment_provider_accounts": can_manage_payment_provider_accounts, "payment_provider_account_management_enabled": app.config.get("MERCADOPAGO_ACCOUNT_MANAGEMENT_ENABLED", False)}
 
 if __name__ == "__main__":
     app.run(debug=True)

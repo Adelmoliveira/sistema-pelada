@@ -1,9 +1,9 @@
-const CACHE_NAME = "peladeiros-gpcta-v8";
+const CACHE_NAME = "peladeiros-gpcta-v10";
 const OFFLINE_URL = "/offline";
 const APP_SHELL = [
   OFFLINE_URL,
   "/static/style.css",
-  "/static/pwa.js?v=8",
+  "/static/pwa.js?v=10",
   "/static/pwa-update.js",
   "/static/manifest.webmanifest",
   "/static/icons/pwa-192.png",
@@ -22,6 +22,8 @@ self.addEventListener("activate", event => {
     caches.keys()
       .then(keys => Promise.all(keys.filter(key => key.startsWith("peladeiros-gpcta-") && key !== CACHE_NAME).map(key => caches.delete(key))))
       .then(() => self.clients.claim())
+      .then(() => self.clients.matchAll({type: "window", includeUncontrolled: true}))
+      .then(list => Promise.all(list.map(client => client.postMessage({type: "financial-cache-invalidated"}))))
   );
 });
 
@@ -123,9 +125,18 @@ self.addEventListener("message", event => {
 
 self.addEventListener("fetch", event => {
   const request = event.request;
-  if (request.method !== "GET") return;
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
+  const financialPaths = [
+    "/administracao/mercado-pago", "/pix/", "/creditos", "/finance",
+    "/cron/payment-reminders", "/material-esportivo/"
+  ];
+  // Financial traffic is always network-only and has no offline fallback.
+  if (financialPaths.some(prefix => url.pathname.startsWith(prefix))) {
+    event.respondWith(fetch(request, {cache: "no-store"}));
+    return;
+  }
+  if (request.method !== "GET") return;
   if (request.mode === "navigate") {
     // Authenticated pages are network-only, never written to the offline cache.
     event.respondWith(fetch(request).catch(async () => {

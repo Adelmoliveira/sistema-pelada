@@ -1,4 +1,5 @@
 import subprocess
+import shutil
 import unittest
 from datetime import date
 from unittest.mock import patch
@@ -11,6 +12,7 @@ from src.services.bar_receivables import receivables as bar
 from src.services.sports_receivables import receivables as sports
 
 
+@unittest.skipUnless(shutil.which("pdftotext"), "pdftotext is required to inspect PDF text")
 class ReceivablesPdfTest(unittest.TestCase):
     setUp=fixtures.BarReceivablesTest.setUp
     tearDown=fixtures.BarReceivablesTest.tearDown

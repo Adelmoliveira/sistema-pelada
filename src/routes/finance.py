@@ -21,6 +21,15 @@ from src.services.finance_accounts import (
 )
 from src.services.finance_ledger_pdf import build_finance_ledger_pdf
 from src.services.monthly_sales_report import build_monthly_sales_pdf, monthly_sales_data
+from src.services.payment_provider_accounts import (
+    PaymentProviderAccountError,
+    PaymentProviderAccountService,
+)
+from src.services.static_pix_policy import (
+    StaticPixPolicyError,
+    legacy_static_pix_blocked,
+    reminder_templates,
+)
 from src.services.push_notifications import (
     send_birthday_notifications,
     send_transfer_window_notifications,
@@ -29,6 +38,14 @@ from src.services.push_notifications import (
 from src.utils import SAO_PAULO, alphabetical_key, money, brdate, cents, month_bounds, add_months, local_today
 
 bp = Blueprint("finance", __name__)
+
+
+@bp.after_request
+def no_store_financial_reminders(response):
+    if request.path.startswith("/finance/reminders") or request.path == "/cron/payment-reminders":
+        response.headers["Cache-Control"] = "no-store, private"
+        response.headers["Pragma"] = "no-cache"
+    return response
 WEEKLY_TRIBUTE_SECRET_KEY = "weekly_tribute_cron_secret_hash"
 
 
@@ -883,6 +900,11 @@ def smtp_configuration():
 def reminders():
     db = get_db()
     settings = get_reminder_settings(db)
+    try:
+        legacy_payment_details_blocked = legacy_static_pix_blocked(db)
+    except StaticPixPolicyError:
+        current_app.logger.warning("Política de dados financeiros legados indisponível.")
+        return "Lembretes temporariamente indisponíveis.", 503
     today = local_today()
     debtors = outstanding_players(db, today)
     history = db.execute(
@@ -893,7 +915,7 @@ def reminders():
     return render_template(
         "reminders.html", settings=settings, debtors=debtors, history=history,
         smtp_ready=bool(sender and password), sender=sender or "diretoriagpcta@gmail.com",
-        today=today,
+        today=today, legacy_payment_details_blocked=legacy_payment_details_blocked,
     )
 
 
@@ -915,8 +937,12 @@ def debtors_pdf():
 def save_reminder_settings():
     db = get_db()
     settings = get_reminder_settings(db)
-    subject = request.form.get("subject", "").strip()
-    body = request.form.get("body", "").strip()
+    try:
+        protected = legacy_static_pix_blocked(db)
+    except StaticPixPolicyError:
+        return "Configuração temporariamente indisponível.", 503
+    subject = request.form.get("subject", "").strip() if not protected else settings["subject"]
+    body = request.form.get("body", "").strip() if not protected else settings["body"]
     try:
         day = int(request.form.get("schedule_day", "5"))
         if not 1 <= day <= 28:
@@ -946,7 +972,12 @@ def send_reminders_now():
     if not sender or not password:
         flash("Configure GMAIL_SMTP_USER e GMAIL_APP_PASSWORD na Vercel antes de enviar.", "danger")
         return redirect(url_for("finance.reminders"))
-    result = dispatch_reminders(get_db(), get_reminder_settings(get_db()), sender, password, local_today())
+    try:
+        result = dispatch_reminders(get_db(), get_reminder_settings(get_db()), sender, password, local_today())
+    except StaticPixPolicyError:
+        current_app.logger.warning("Envio bloqueado: política de dados financeiros indisponível.")
+        flash("Não foi possível validar com segurança o conteúdo dos lembretes.", "danger")
+        return redirect(url_for("finance.reminders"))
     category = "warning" if result["failed"] else "success"
     flash(
         f"Envio concluído: {result['sent']} enviado(s), {result['skipped']} já enviado(s), "
@@ -978,8 +1009,14 @@ def send_test_reminder():
         "missing_month_names": "mês de teste",
     }
     context = reminder_context(sample_debtor, today)
-    subject = render_template_text(settings["subject"], context)
-    body = render_template_text(settings["body"], context)
+    try:
+        subject_template, body_template, _ = reminder_templates(get_db(), settings)
+    except StaticPixPolicyError:
+        current_app.logger.warning("Teste bloqueado: política de dados financeiros indisponível.")
+        flash("Não foi possível validar com segurança o conteúdo do lembrete.", "danger")
+        return redirect(url_for("finance.reminders"))
+    subject = render_template_text(subject_template, context)
+    body = render_template_text(body_template, context)
     try:
         send_gmail(sender, password, recipient, subject, body)
     except Exception as exc:
@@ -1032,13 +1069,17 @@ def expire_pix_checkouts_cron():
     if not current_app.config.get('CRON_ENABLED', False) or not current_app.config.get('EXTERNAL_PAYMENTS_ENABLED', False):
         return jsonify(error="Expiração Pix indisponível neste ambiente."), 403
     cutoff = current_app.config.get('PIX_ABANDONMENT_NOT_BEFORE')
-    token = current_app.config.get('MERCADOPAGO_ACCESS_TOKEN')
-    if not cutoff or not token:
-        return jsonify(error="Configure o marco do deploy e Mercado Pago antes de habilitar a expiração."), 503
+    if not cutoff:
+        return jsonify(error="Configure o marco do deploy antes de habilitar a expiração."), 503
     from src.services.pix_checkout_abandonment import expire_recent_checkouts
     try:
-        result = expire_recent_checkouts(get_db(), token, cutoff)
-    except ValueError as exc:
+        db = get_db()
+        result = expire_recent_checkouts(
+            db,
+            PaymentProviderAccountService.from_config(db, current_app.config),
+            cutoff,
+        )
+    except (ValueError, PaymentProviderAccountError) as exc:
         return jsonify(error=str(exc)), 503
     return jsonify(ok=True, **result)
 
@@ -1066,7 +1107,11 @@ def payment_reminders_cron():
     if not sender or not password:
         current_app.logger.error("Lembretes habilitados sem configuração SMTP completa.")
         return jsonify(error="Configuração de e-mail incompleta.", transfer_push_sent=transfer_push_sent, birthday_push_sent=birthday_push_sent), 503
-    result = dispatch_reminders(db, settings, sender, password, today)
+    try:
+        result = dispatch_reminders(db, settings, sender, password, today)
+    except StaticPixPolicyError:
+        current_app.logger.warning("Cron bloqueado: política de dados financeiros indisponível.")
+        return jsonify(error="Não foi possível validar com segurança o conteúdo dos lembretes."), 503
     return jsonify(ok=result["failed"] == 0, transfer_push_sent=transfer_push_sent, birthday_push_sent=birthday_push_sent, **result), 200 if result["failed"] == 0 else 502
 
 

@@ -1,6 +1,7 @@
 import os
 import sqlite3
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -18,6 +19,91 @@ CREATE TABLE IF NOT EXISTS users (
     active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS user_permissions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    permission TEXT NOT NULL CHECK(permission IN ('payment_provider_accounts_admin')),
+    granted_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(user_id,permission)
+);
+CREATE INDEX IF NOT EXISTS idx_user_permissions_permission
+    ON user_permissions(permission,user_id);
+CREATE TABLE IF NOT EXISTS user_permission_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    permission TEXT NOT NULL CHECK(permission IN ('payment_provider_accounts_admin')),
+    action TEXT NOT NULL CHECK(action IN ('bootstrap','transfer','recovery')),
+    actor_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    target_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    previous_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    deployment_reference TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_user_permission_audit_permission
+    ON user_permission_audit(permission,created_at);
+CREATE TABLE IF NOT EXISTS payment_provider_accounts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    provider TEXT NOT NULL CHECK(provider IN ('mercadopago')),
+    display_name TEXT NOT NULL CHECK(length(trim(display_name)) > 0),
+    provider_user_id TEXT,
+    provider_email_masked TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'validating'
+        CHECK(status IN ('validating','validated','active','historical','validation_failed','disabled')),
+    credential_source TEXT NOT NULL DEFAULT 'encrypted_database'
+        CHECK(credential_source IN ('encrypted_database','legacy_environment')),
+    identity_verified_at TEXT,
+    webhook_verified_at TEXT,
+    operational_tested_at TEXT,
+    activated_at TEXT,
+    deactivated_at TEXT,
+    created_by INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    validated_by INTEGER REFERENCES users(id) ON DELETE RESTRICT,
+    activated_by INTEGER REFERENCES users(id) ON DELETE RESTRICT,
+    deactivated_by INTEGER REFERENCES users(id) ON DELETE RESTRICT,
+    last_validation_error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_payment_provider_accounts_active
+    ON payment_provider_accounts(provider) WHERE status='active';
+CREATE INDEX IF NOT EXISTS idx_payment_provider_accounts_status
+    ON payment_provider_accounts(provider,status,created_at);
+CREATE TABLE IF NOT EXISTS payment_provider_credentials (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id INTEGER NOT NULL REFERENCES payment_provider_accounts(id) ON DELETE RESTRICT,
+    version INTEGER NOT NULL CHECK(version > 0),
+    access_token_ciphertext BYTEA NOT NULL CHECK(length(access_token_ciphertext) > 16),
+    access_token_nonce BYTEA NOT NULL CHECK(length(access_token_nonce) = 12),
+    webhook_secret_ciphertext BYTEA NOT NULL CHECK(length(webhook_secret_ciphertext) > 16),
+    webhook_secret_nonce BYTEA NOT NULL CHECK(length(webhook_secret_nonce) = 12),
+    algorithm TEXT NOT NULL DEFAULT 'AES-256-GCM' CHECK(algorithm='AES-256-GCM'),
+    encryption_key_id TEXT NOT NULL CHECK(length(trim(encryption_key_id)) > 0),
+    created_by INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    retired_at TEXT,
+    UNIQUE(account_id,version)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_payment_provider_credentials_current
+    ON payment_provider_credentials(account_id) WHERE retired_at IS NULL;
+CREATE TABLE IF NOT EXISTS payment_provider_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id INTEGER REFERENCES payment_provider_accounts(id) ON DELETE RESTRICT,
+    provider TEXT NOT NULL CHECK(provider IN ('mercadopago')),
+    action TEXT NOT NULL CHECK(action IN (
+        'create','validate','validation_failed','activate','deactivate',
+        'change_attempt','credential_rotate','webhook_verify','operational_test'
+    )),
+    success INTEGER NOT NULL CHECK(success IN (0,1)),
+    actor_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    request_id TEXT NOT NULL DEFAULT '',
+    source_ip TEXT NOT NULL DEFAULT '',
+    details_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_payment_provider_audit_account
+    ON payment_provider_audit(account_id,created_at,id);
+CREATE INDEX IF NOT EXISTS idx_payment_provider_audit_actor
+    ON payment_provider_audit(actor_user_id,created_at,id);
 CREATE TABLE IF NOT EXISTS password_reset_tokens (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -149,6 +235,7 @@ CREATE TABLE IF NOT EXISTS sales (
     mercadopago_payment_id TEXT,
     external_reference TEXT,
     idempotency_key TEXT,
+    provider_account_id INTEGER REFERENCES payment_provider_accounts(id) ON DELETE RESTRICT,
     paid_at TEXT,
     ready_for_delivery INTEGER NOT NULL DEFAULT 0,
     delivered_at TEXT,
@@ -197,6 +284,7 @@ CREATE TABLE IF NOT EXISTS sports_installment_payment_attempts (
     mercado_pago_payment_id TEXT UNIQUE,
     external_reference TEXT NOT NULL UNIQUE,
     idempotency_key TEXT NOT NULL UNIQUE,
+    provider_account_id INTEGER REFERENCES payment_provider_accounts(id) ON DELETE RESTRICT,
     qr_code TEXT,
     qr_code_base64 TEXT,
     ticket_url TEXT,
@@ -244,6 +332,7 @@ CREATE TABLE IF NOT EXISTS bar_credit_topups (
     mercadopago_payment_id TEXT,
     external_reference TEXT UNIQUE,
     idempotency_key TEXT,
+    provider_account_id INTEGER REFERENCES payment_provider_accounts(id) ON DELETE RESTRICT,
     paid_at TEXT,
     refunded_at TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -1211,14 +1300,37 @@ def initialize_sqlite_database(database_path):
         wrapper.close()
     return path
 
+@contextmanager
+def _sqlite_legacy_table_rebuild(connection):
+    """Preserve dependent object names and restore connection PRAGMAs."""
+    previous_foreign_keys = int(connection.execute("PRAGMA foreign_keys").fetchone()[0])
+    previous_legacy_alter_table = int(
+        connection.execute("PRAGMA legacy_alter_table").fetchone()[0]
+    )
+    connection.commit()
+    connection.execute("PRAGMA foreign_keys = OFF")
+    connection.execute("PRAGMA legacy_alter_table = ON")
+    try:
+        yield
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.execute(
+            f"PRAGMA legacy_alter_table = {previous_legacy_alter_table}"
+        )
+        connection.execute(f"PRAGMA foreign_keys = {previous_foreign_keys}")
+
+
 def migrate_payment_method(connection):
     row = connection.execute(
         "SELECT sql FROM sqlite_master WHERE type='table' AND name='sales'"
     ).fetchone()
     if not row or "'Créditos'" in (row[0] or ""):
         return
-    connection.execute("PRAGMA foreign_keys = OFF")
-    connection.executescript("""
+    with _sqlite_legacy_table_rebuild(connection):
+        connection.executescript("""
         BEGIN;
         ALTER TABLE sale_items RENAME TO sale_items_old;
         ALTER TABLE sales RENAME TO sales_old;
@@ -1248,8 +1360,7 @@ def migrate_payment_method(connection):
         CREATE INDEX IF NOT EXISTS idx_sales_created ON sales(created_at);
         CREATE INDEX IF NOT EXISTS idx_items_sale ON sale_items(sale_id);
         COMMIT;
-    """)
-    connection.execute("PRAGMA foreign_keys = ON")
+        """)
 
 def migrate_credit_payment_method(connection):
     """Allow the new credit wallet payment method on existing SQLite databases."""
@@ -1479,6 +1590,44 @@ def migrate_sale_delivery_operations(connection):
     if item_exists:
         connection.execute("CREATE INDEX IF NOT EXISTS idx_sale_item_deliveries_operation ON sale_item_deliveries(delivery_operation_id)")
     connection.commit()
+
+
+def ensure_payment_provider_schema_sqlite(connection):
+    """Add optional provider links to SQLite tables created before this feature.
+
+    Some test fixtures install the installment tables from their versioned
+    PostgreSQL migrations after the base schema. Calling this helper again is
+    safe and gives those fixtures the same nullable association as production.
+    Existing rows deliberately remain NULL and continue to represent legacy
+    environment credentials.
+    """
+    tables = {
+        row[0]
+        for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()
+    }
+    targets = (
+        "sales",
+        "bar_credit_topups",
+        "bar_installment_payment_attempts",
+        "sports_installment_payment_attempts",
+    )
+    for table in targets:
+        if table not in tables:
+            continue
+        columns = {
+            row[1] for row in connection.execute(f"PRAGMA table_info({table})")
+        }
+        if "provider_account_id" not in columns:
+            connection.execute(
+                f"ALTER TABLE {table} ADD COLUMN provider_account_id INTEGER "
+                "REFERENCES payment_provider_accounts(id) ON DELETE RESTRICT"
+            )
+        connection.execute(
+            f"CREATE INDEX IF NOT EXISTS idx_{table}_provider_account "
+            f"ON {table}(provider_account_id)"
+        )
 
 
 def init_sqlite(wrapper):
@@ -1759,9 +1908,24 @@ def init_sqlite(wrapper):
     sale_info = list(conn.execute("PRAGMA table_info(sales)"))
     player_not_null = any(row[1] == "player_id" and int(row[3] or 0) == 1 for row in sale_info)
     if player_not_null:
+        previous_foreign_keys = int(conn.execute("PRAGMA foreign_keys").fetchone()[0])
+        previous_legacy_alter_table = int(
+            conn.execute("PRAGMA legacy_alter_table").fetchone()[0]
+        )
+        # PRAGMA foreign_keys is a no-op while a transaction is active. Isolate
+        # the rebuild so rollback and restoration also work on exceptional paths.
+        conn.commit()
         conn.execute("PRAGMA foreign_keys = OFF")
-        conn.execute("ALTER TABLE sales RENAME TO sales_legacy_event_migration")
-        conn.execute("""CREATE TABLE sales (
+        # Keep dependent foreign keys, views and triggers pointed at ``sales``
+        # while the legacy table is rebuilt.  Modern SQLite otherwise rewrites
+        # those objects to the temporary table name and validates every trigger
+        # during RENAME (including purchase-observation triggers installed
+        # above), which makes upgrades of older schemas fail.
+        conn.execute("PRAGMA legacy_alter_table = ON")
+        try:
+            conn.execute("BEGIN")
+            conn.execute("ALTER TABLE sales RENAME TO sales_legacy_event_migration")
+            conn.execute("""CREATE TABLE sales (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             player_id INTEGER REFERENCES players(id),
             event_id INTEGER REFERENCES bar_events(id),
@@ -1776,16 +1940,27 @@ def init_sqlite(wrapper):
             delivered_at TEXT, delivered_by INTEGER REFERENCES users(id),
             notes TEXT DEFAULT '', receipt_sent_at TEXT, receipt_error TEXT DEFAULT '',
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        )""")
-        old_columns = {row[1] for row in conn.execute("PRAGMA table_info(sales_legacy_event_migration)")}
-        target_columns = ["id", "player_id", "payment_method", "total_cents", "paid", "payment_status",
-                          "mercadopago_order_id", "mercadopago_payment_id", "external_reference", "idempotency_key",
-                          "paid_at", "ready_for_delivery", "delivered_at", "delivered_by", "notes", "receipt_sent_at",
-                          "receipt_error", "created_at"]
-        available = [column for column in target_columns if column in old_columns]
-        conn.execute(f"INSERT INTO sales({','.join(available)}) SELECT {','.join(available)} FROM sales_legacy_event_migration")
-        conn.execute("DROP TABLE sales_legacy_event_migration")
-        conn.execute("PRAGMA foreign_keys = ON")
+            )""")
+            old_columns = {row[1] for row in conn.execute("PRAGMA table_info(sales_legacy_event_migration)")}
+            target_columns = ["id", "player_id", "payment_method", "total_cents", "paid", "payment_status",
+                              "mercadopago_order_id", "mercadopago_payment_id", "external_reference", "idempotency_key",
+                              "paid_at", "ready_for_delivery", "delivered_at", "delivered_by", "notes", "receipt_sent_at",
+                              "receipt_error", "created_at"]
+            available = [column for column in target_columns if column in old_columns]
+            conn.execute(f"INSERT INTO sales({','.join(available)}) SELECT {','.join(available)} FROM sales_legacy_event_migration")
+            conn.execute("DROP TABLE sales_legacy_event_migration")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.execute(
+                f"PRAGMA legacy_alter_table = {previous_legacy_alter_table}"
+            )
+            conn.execute(f"PRAGMA foreign_keys = {previous_foreign_keys}")
+        # Triggers attached directly to the old table are dropped with it.
+        # Recreate only missing observation triggers; schema_sql is idempotent.
+        conn.executescript(schema_sql())
         sale_columns = {row[1] for row in conn.execute("PRAGMA table_info(sales)")}
     for column, definition in {
         "event_id": "INTEGER REFERENCES bar_events(id)",
@@ -1974,7 +2149,9 @@ def init_sqlite(wrapper):
         conn.commit()
         conn.execute("PRAGMA legacy_alter_table=OFF")
         conn.execute("PRAGMA foreign_keys=ON")
+    ensure_payment_provider_schema_sqlite(conn)
     conn.commit()
+
 
 def init_postgres(wrapper):
     """Legacy monolithic bootstrap; prefer versioned Supabase migrations."""

@@ -7,6 +7,7 @@ from email.message import EmailMessage
 
 from src.utils import alphabetical_key, money
 from src.services.push_notifications import send_player_push
+from src.services.static_pix_policy import reminder_templates
 
 
 MONTH_NAMES = (
@@ -17,20 +18,12 @@ MONTH_NAMES = (
 DEFAULT_REMINDER_SUBJECT = "Pendência financeira - Peladeiros GPCTA"
 DEFAULT_REMINDER_BODY = """Prezado Peladeiro **{{ nome }}**,
 
-Identificamos pendências financeiras. Segue o detalhamento:
+Identificamos pendências financeiras junto ao GPCTA.
 
-**Débito {{ ano }} (até {{ mes }}):** **{{ debito }}**
-**Total a pagar:** **{{ total }}**
+**Período pendente:** {{ meses }} de {{ ano }}
+**Total pendente:** **{{ total }}**
 
-**Gentileza realizar o pagamento o mais breve possível** e enviar o comprovante respondendo este e-mail.
-
-----DADOS-PARA-PAGAMENTO------------------------
-BANCO DO BRASIL
-Agência: 5899-8
-C/C: 19118-3
-Poupança, variação 51
-Titular: Mário Paulo Alves Júnior
-Chave PIX: diretoriagpcta@gmail.com"""
+Consulte as orientações oficiais da diretoria para regularização."""
 
 
 def get_reminder_settings(db):
@@ -122,7 +115,7 @@ def send_gmail(sender, app_password, recipient, subject, body):
     message.set_content(body.replace("**", ""))
     html_body = f"""<div style="margin:0;background:#f2f6f9;padding:24px;font-family:Arial,sans-serif;color:#183247">
       <div style="max-width:620px;margin:auto;background:#fff;border-radius:14px;overflow:hidden;box-shadow:0 3px 12px #1232">
-        <div style="background:#07558c;padding:20px;text-align:center"><img src="https://sistema-pelada-one.vercel.app/static/logo-gpcta.jpeg" alt="Logo GPCTA" style="max-width:110px;max-height:90px;object-fit:contain"><h1 style="color:#fff;font-size:22px;margin:10px 0 0">PELADEIROS GPCTA</h1></div>
+        <div style="background:#07558c;padding:20px;text-align:center"><img src="https://gpcta.com.br/static/logo-gpcta.jpeg" alt="Logo GPCTA" style="max-width:110px;max-height:90px;object-fit:contain"><h1 style="color:#fff;font-size:22px;margin:10px 0 0">PELADEIROS GPCTA</h1></div>
         <div style="padding:24px"><h2 style="margin-top:0;color:#07558c">Lembrete de pendência financeira</h2>{markdown_email_html(body)}
         <p style="margin-top:24px;color:#607d8b;font-size:13px">Mensagem enviada pelo sistema PELADEIROS GPCTA.</p></div>
       </div>
@@ -166,8 +159,12 @@ def dispatch_reminders(db, settings, sender, app_password, today, send_func=send
             continue
 
         context = reminder_context(debtor, today)
-        subject = render_template_text(settings["subject"], context)
-        body = render_template_text(settings["body"], context)
+        # Re-evaluate immediately before rendering each outbound message so an
+        # activation that happened during a long batch switches the remainder
+        # of that batch to the controlled template.
+        subject_template, body_template, _ = reminder_templates(db, settings)
+        subject = render_template_text(subject_template, context)
+        body = render_template_text(body_template, context)
         try:
             send_func(sender, app_password, debtor["email"], subject, body)
             status, error = "sent", ""

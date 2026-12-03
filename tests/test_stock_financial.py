@@ -1,5 +1,6 @@
 import os
 import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from pathlib import Path
@@ -194,7 +195,7 @@ class StockFinancialPageTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.path = str(Path(directory.name)/'financial.db')
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.executescript(SCHEMA.replace('password_required INTEGER NOT NULL DEFAULT 1,',
                                            'password_required INTEGER NOT NULL DEFAULT 1,player_id INTEGER,'))
             for role in ('manager','staff','client'):
@@ -227,24 +228,24 @@ class StockFinancialPageTest(unittest.TestCase):
 
     def test_get_and_post_do_not_write_financial_data(self):
         self.login(1)
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             before = '\n'.join(db.iterdump())
         self.client.get('/stock/financial')
         response = self.client.post('/stock/financial',data={'stock':999})
         self.assertIn(response.status_code,(302,303,405))
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual('\n'.join(db.iterdump()),before)
 
     def test_partial_and_empty_states_and_escaped_product_names(self):
         self.login(1)
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("INSERT INTO products(name,category,stock,price_cents) VALUES('<script>alert(1)</script>','Bar',2,100)")
         page = self.client.get('/stock/financial').get_data(as_text=True)
         self.assertIn('Totais de custo e margem parciais',page)
         self.assertIn('Sem custo apurado',page)
         self.assertIn('&lt;script&gt;',page)
         self.assertNotIn('<script>alert(1)</script>',page)
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute('DELETE FROM restocks')
             db.execute('DELETE FROM products')
         self.assertIn('Nenhum produto do bar',self.client.get('/stock/financial').get_data(as_text=True))

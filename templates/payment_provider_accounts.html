@@ -1,0 +1,44 @@
+{% extends 'base.html' %}
+{% block title %}Mercado Pago · Administração{% endblock %}
+{% block content %}
+<div class="mp-admin" data-responsive-admin="true">
+  <div class="d-flex flex-column flex-lg-row justify-content-between align-items-lg-start gap-3 mb-4">
+    <div><h1 class="h3 mb-1">Conta recebedora Mercado Pago</h1><p class="text-muted mb-0">Cadastro seguro e validação da próxima conta da diretoria.</p></div>
+    <span class="badge rounded-pill text-bg-warning align-self-start">Ativação bloqueada nesta etapa</span>
+  </div>
+
+  <div class="alert alert-info" role="status"><strong>Histórico preservado.</strong> Pagamentos concluídos permanecem vinculados à conta que os recebeu e não serão migrados.</div>
+
+  <div class="row g-3 mb-4">
+    <div class="col-12 col-xl-7"><section class="card shadow-sm h-100"><div class="card-header"><strong>Estado atual da integração</strong></div><div class="card-body">
+      {% if active_account %}
+      <dl class="mp-state-grid mb-0"><div><dt>Estado</dt><dd><span class="badge text-bg-success">Conta gerenciada ativa</span></dd></div><div><dt>Conta</dt><dd>{{active_account['display_name']}}</dd></div><div><dt>Identidade</dt><dd>{{active_account['provider_email_masked'] or ('ID ' ~ active_account['provider_user_id'])}}</dd></div><div><dt>Última ativação</dt><dd>{{active_account['activated_at']|brdate if active_account['activated_at'] else 'Não registrada'}}</dd></div><div><dt>Responsável</dt><dd>{{active_account['activated_by_name'] or 'Não registrado'}}</dd></div></dl>
+      {% else %}
+      <span class="badge text-bg-secondary mb-2">Integração legada</span><p class="mb-0">Nenhuma conta gerenciada está ativa. Os fluxos atuais continuam usando exclusivamente a configuração legada do ambiente.</p>
+      {% endif %}
+    </div></section></div>
+    <div class="col-12 col-xl-5"><section class="card shadow-sm h-100"><div class="card-header"><strong>Critérios para ativação futura</strong></div><div class="card-body"><ul class="mp-checklist mb-3"><li>Identidade recebedora validada</li><li>Webhook configurado e verificado com evidência real</li><li>Teste operacional controlado concluído</li><li>Fluxos financeiros integrados e homologados</li></ul><button class="btn btn-secondary w-100" type="button" disabled aria-disabled="true" title="Indisponível até concluir integração e homologação">Ativar conta recebedora</button><small class="text-muted d-block mt-2">O servidor também rejeita qualquer tentativa direta de ativação.</small></div></section></div>
+  </div>
+
+  <div class="row g-3 mb-4">
+    <div class="col-12 col-xl-7"><section class="card shadow-sm"><div class="card-header"><strong>Cadastrar e validar nova conta</strong></div><div class="card-body">
+      <form method="post" action="{{url_for('payment_provider_accounts.create_and_validate')}}" class="row g-3" autocomplete="off">
+        <input type="hidden" name="csrf_token" value="{{csrf_token()}}">
+        <div class="col-12"><label class="form-label" for="display-name">Nome amigável da conta</label><input class="form-control" id="display-name" name="display_name" maxlength="120" required placeholder="Ex.: Diretoria 2027"></div>
+        <div class="col-12"><label class="form-label" for="access-token">Access Token de produção</label><input class="form-control" id="access-token" name="access_token" type="password" required autocomplete="new-password" spellcheck="false"><div class="form-text">O valor será cifrado antes de ser armazenado e nunca será exibido novamente.</div></div>
+        <div class="col-12"><label class="form-label" for="webhook-secret">Segredo do webhook</label><input class="form-control" id="webhook-secret" name="webhook_secret" type="password" required autocomplete="new-password" spellcheck="false"></div>
+        <div class="col-12"><label class="form-label" for="current-password">Confirme sua senha atual</label><input class="form-control" id="current-password" name="current_password" type="password" required autocomplete="current-password"></div>
+        <div class="col-12"><button class="btn btn-primary w-100 mp-primary-action" type="submit">Validar nova conta</button></div>
+      </form>
+    </div></section></div>
+    <div class="col-12 col-xl-5"><section class="card shadow-sm h-100"><div class="card-header"><strong>Orientação ao novo diretor</strong></div><div class="card-body"><ol class="mp-steps"><li>Acesse a área de desenvolvedores da conta Mercado Pago da nova diretoria.</li><li>Abra a aplicação usada pelo GPCTA e copie somente as credenciais de <strong>produção</strong>.</li><li>Cadastre uma notificação para eventos de pagamentos/orders usando exatamente:<code>{{webhook_url}}</code></li><li>Use exclusivamente o domínio oficial <strong>gpcta.com.br</strong>. Não cadastre URLs de Vercel, Supabase, IPs ou domínios alternativos.</li><li>Copie o segredo de assinatura do webhook e preencha o formulário ao lado.</li></ol><div class="alert alert-warning small mb-0">Não envie credenciais por e-mail, mensagem ou captura de tela. Digite-as somente nesta página autenticada.</div></div></section></div>
+  </div>
+
+  <section class="card shadow-sm mb-4"><div class="card-header"><strong>Contas cadastradas</strong></div><div class="card-body p-0"><div class="table-responsive"><table class="table align-middle mb-0"><thead><tr><th>Conta</th><th>Identidade recebedora</th><th>Estado</th><th>Identidade</th><th>Webhook</th><th>Teste</th><th>Criada por</th></tr></thead><tbody>{% for account in accounts %}<tr><td><strong>{{account['display_name']}}</strong><small class="d-block text-muted">{{account['created_at']|brdate}}</small></td><td>{{account['provider_email_masked'] or ('ID ' ~ account['provider_user_id'] if account['provider_user_id'] else 'Não validada')}}</td><td><span class="badge {{'text-bg-success' if account['status']=='active' else ('text-bg-primary' if account['status']=='validated' else ('text-bg-secondary' if account['status']=='historical' else 'text-bg-warning'))}}">{{account['status']}}</span></td><td>{{'Validada' if account['identity_verified_at'] else 'Pendente'}}</td><td>{{'Verificado' if account['webhook_verified_at'] else 'Pendente'}}</td><td>{{'Concluído' if account['operational_tested_at'] else 'Pendente'}}</td><td>{{account['created_by_name']}}</td></tr>{% else %}<tr><td colspan="7" class="text-center text-muted py-4">Nenhuma conta gerenciada cadastrada.</td></tr>{% endfor %}</tbody></table></div></div></section>
+
+  <div class="row g-3">
+    <div class="col-12 col-xl-7"><section class="card shadow-sm h-100"><div class="card-header"><strong>Histórico administrativo</strong></div><div class="card-body"><div class="mp-audit-list">{% for event in audit %}<div><span class="badge {{'text-bg-success' if event['success'] else 'text-bg-danger'}}">{{'Sucesso' if event['success'] else 'Rejeitada'}}</span><strong>{{event['action']}}</strong><small>{{event['actor_name']}} · {{event['created_at']|brdate}}</small></div>{% else %}<p class="text-muted mb-0">Nenhuma ação registrada.</p>{% endfor %}</div></div></section></div>
+    <div class="col-12 col-xl-5"><section class="card shadow-sm h-100 border-warning"><div class="card-header"><strong>Transferir autorização administrativa</strong></div><div class="card-body"><p class="small text-muted">A transferência remove sua autorização e entrega o controle ao novo gestor. Ela não troca a conta recebedora.</p>{% if managers %}<form method="post" action="{{url_for('payment_provider_accounts.transfer_authority')}}" class="row g-3"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><div class="col-12"><label class="form-label" for="target-manager">Novo gestor autorizado</label><select class="form-select" id="target-manager" name="target_manager_id" required><option value="">Selecione</option>{% for manager in managers %}<option value="{{manager['id']}}">{{manager['name']}} ({{manager['username']}})</option>{% endfor %}</select></div><div class="col-12"><label class="form-label" for="transfer-password">Confirme sua senha</label><input class="form-control" id="transfer-password" name="current_password" type="password" required autocomplete="current-password"></div><div class="col-12"><button class="btn btn-outline-warning w-100" type="submit" onclick="return confirm('Transferir sua autorização para o gestor selecionado?')">Transferir autorização</button></div></form>{% else %}<p class="text-muted mb-0">Cadastre outro gestor ativo antes de transferir.</p>{% endif %}</div></section></div>
+  </div>
+</div>
+{% endblock %}

@@ -107,6 +107,14 @@
         return registration.update().catch(() => undefined).then(() => registration); })
       .catch(error => { console.warn("PWA indisponível:", error); throw error; });
     navigator.serviceWorker.addEventListener("message", event => {
+      if (event.data && event.data.type === "financial-cache-invalidated") {
+        document.querySelectorAll("#pix-image, #credit-image").forEach(image => image.removeAttribute("src"));
+        document.querySelectorAll("#pix-payload, #credit-payload").forEach(field => { field.value = ""; });
+        const financialPath = ["/pix/", "/creditos", "/finance", "/administracao/mercado-pago", "/material-esportivo/"]
+          .some(prefix => window.location.pathname.startsWith(prefix));
+        if (financialPath || document.querySelector("#generate-pix, .credit-buy, .sports-pay")) window.location.reload();
+        return;
+      }
       if (event.data && event.data.type === "notification-count") {
         updateNotificationBell(event.data.count);
         syncAppBadge();
