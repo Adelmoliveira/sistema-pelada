@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sqlite3
+from contextlib import closing
 import sys
 import tempfile
 import time
@@ -29,6 +30,7 @@ from flask import has_request_context
 from src.db import (
     DbWrapper,
     connect_db,
+    connect_sqlite,
     get_db,
     init_postgres,
     init_sqlite,
@@ -1916,14 +1918,17 @@ class MercadoPagoFlowTest(unittest.TestCase):
 
     def test_sqlite_bootstrap_includes_notification_outbox(self):
         with app.app_context():
-            row = get_db().execute(
+            db = get_db()
+            row = db.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='notification_outbox'"
             ).fetchone()
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
         self.assertIsNotNone(row)
 
     def test_sqlite_migrates_legacy_sale_item_deliveries_without_backfill(self):
         legacy_path = str(Path(self.tempdir.name) / "legacy_delivery.db")
-        with sqlite3.connect(legacy_path) as conn:
+        with closing(sqlite3.connect(legacy_path)) as conn:
             conn.execute("CREATE TABLE users(id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE, name TEXT NOT NULL, password_hash TEXT NOT NULL, password_required INTEGER NOT NULL DEFAULT 1, role TEXT NOT NULL DEFAULT 'manager', active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
             conn.execute("CREATE TABLE players(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, email TEXT DEFAULT '', active INTEGER NOT NULL DEFAULT 1)")
             conn.execute("CREATE TABLE products(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, category TEXT NOT NULL, price_cents INTEGER NOT NULL, cost_cents INTEGER NOT NULL, stock INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
@@ -1937,8 +1942,24 @@ class MercadoPagoFlowTest(unittest.TestCase):
             conn.execute("INSERT INTO sale_items(sale_id,product_id,quantity,unit_price_cents,unit_cost_cents) VALUES(?,?,?,?,?)", (1, 1, 2, 500, 200))
             conn.execute("INSERT INTO sale_item_deliveries(sale_item_id,quantity,delivered_by,delivered_at) VALUES(?,?,?,?)", (1, 1, None, "2024-01-01T12:00:00"))
             conn.commit()
+        wrapper = connect_sqlite(legacy_path)
+        wrapper.conn.execute("PRAGMA legacy_alter_table = OFF")
+
+        def deny_temporary_sales_drop(action, name, *_args):
+            if action == sqlite3.SQLITE_DROP_TABLE and name == "sales_legacy_event_migration":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        wrapper.conn.set_authorizer(deny_temporary_sales_drop)
+        with self.assertRaises(sqlite3.DatabaseError):
+            init_sqlite(wrapper)
+        self.assertEqual(wrapper.conn.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+        self.assertEqual(wrapper.conn.execute("PRAGMA legacy_alter_table").fetchone()[0], 0)
+        wrapper.conn.set_authorizer(None)
+        wrapper.close()
         initialize_sqlite_database(legacy_path)
-        with sqlite3.connect(legacy_path) as conn:
+        initialize_sqlite_database(legacy_path)
+        with closing(sqlite3.connect(legacy_path)) as conn:
             columns = {row[1] for row in conn.execute("PRAGMA table_info(sale_item_deliveries)").fetchall()}
             self.assertIn("delivery_operation_id", columns)
             legacy_value = conn.execute("SELECT delivery_operation_id FROM sale_item_deliveries WHERE id=1").fetchone()[0]
@@ -1955,6 +1976,21 @@ class MercadoPagoFlowTest(unittest.TestCase):
                 (2,),
             ).fetchone()
             self.assertEqual(row[0], operation_id)
+            self.assertEqual(conn.execute("SELECT stock FROM products WHERE id=1").fetchone()[0], 10)
+            self.assertEqual(conn.execute("SELECT quantity FROM sale_items_net WHERE id=1").fetchone()[0], 2)
+            conn.execute("UPDATE purchase_observation_control SET enabled=1 WHERE id=1")
+            conn.execute("UPDATE sales SET delivered_at=? WHERE id=1", ("2024-01-02T12:00:00",))
+            event = conn.execute(
+                "SELECT source_table,source_id,operation FROM purchase_observation_events "
+                "WHERE source_table='sales' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            self.assertEqual(event, ("sales", 1, "UPDATE"))
+            self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+            stale_objects = conn.execute(
+                "SELECT type,name FROM sqlite_master WHERE sql LIKE '%sales_legacy_event_migration%'"
+            ).fetchall()
+            self.assertEqual(stale_objects, [])
 
     def test_webhook_signature(self):
         data_id = "ORDABC123"
@@ -4217,7 +4253,7 @@ class MercadoPagoFlowTest(unittest.TestCase):
         self.assertIn('rel="manifest" href="/static/manifest.webmanifest"', login)
         self.assertIn('rel="apple-touch-icon"', login)
         self.assertIn('id="pwa-install"', login)
-        self.assertIn('src="/static/pwa.js?v=9"', login)
+        self.assertIn('src="/static/pwa.js?v=10"', login)
         self.assertIn('id="pwa-update"', login)
         self.assertIn('src="/static/pwa-update.js"', login)
 
@@ -4239,7 +4275,8 @@ class MercadoPagoFlowTest(unittest.TestCase):
         self.assertIn('notification.navigate || notification.url', worker)
         self.assertIn('request.mode === "navigate"', worker)
         self.assertNotIn('"/sale"', worker)
-        self.assertNotIn('"/finance"', worker)
+        self.assertIn('"/finance"', worker)
+        self.assertIn('fetch(request, {cache: "no-store"})', worker)
         self.assertEqual(self.client.get("/offline").status_code, 200)
 
     def test_transient_database_failure_preserves_authenticated_session(self):
@@ -4820,6 +4857,10 @@ class MercadoPagoFlowTest(unittest.TestCase):
     def test_webhook_approves_order_and_api_failure_restores_stock(self):
         app.config["EXTERNAL_PAYMENTS_ENABLED"] = True
         sale_id = self.create_order("ORD-WEBHOOK", 1)
+        with app.app_context():
+            external_reference = get_db().execute(
+                "SELECT external_reference FROM sales WHERE id=?", (sale_id,)
+            ).fetchone()["external_reference"]
         data_id = "ORD-WEBHOOK"
         request_id = "request-webhook"
         timestamp = "1742505638683"
@@ -4827,11 +4868,11 @@ class MercadoPagoFlowTest(unittest.TestCase):
         signature = hmac.new(b"webhook-secret", template.encode(), hashlib.sha256).hexdigest()
         approved = {
             "id": data_id,
-            "external_reference": None,
+            "external_reference": external_reference,
             "status": "processed",
             "status_detail": "accredited",
             "total_paid_amount": "3.00",
-            "transactions": {"payments": [{"id": "PAY-WEBHOOK"}]},
+            "transactions": {"payments": [{"id": "PAY-ORD-WEBHOOK"}]},
         }
         with patch("src.routes.sales.get_order", return_value=approved) as get_order_mock:
             response = self.client.post(
@@ -5347,6 +5388,10 @@ class MercadoPagoFlowTest(unittest.TestCase):
     def test_paid_pix_enters_delivery_queue_and_staff_confirms_it(self):
         app.config["EXTERNAL_PAYMENTS_ENABLED"] = True
         sale_id = self.create_order("ORD-DELIVERY", 2)
+        with app.app_context():
+            external_reference = get_db().execute(
+                "SELECT external_reference FROM sales WHERE id=?", (sale_id,)
+            ).fetchone()["external_reference"]
         data_id = "ORD-DELIVERY"
         request_id = "request-delivery"
         timestamp = "1742505638683"
@@ -5354,11 +5399,12 @@ class MercadoPagoFlowTest(unittest.TestCase):
         signature = hmac.new(b"webhook-secret", template.encode(), hashlib.sha256).hexdigest()
         approved = {
             "id": data_id,
+            "external_reference": external_reference,
             "type": "online",
             "status": "processed",
             "status_detail": "accredited",
             "total_paid_amount": "6.00",
-            "transactions": {"payments": [{"id": "PAY-DELIVERY"}]},
+            "transactions": {"payments": [{"id": "PAY-ORD-DELIVERY"}]},
         }
         with patch("src.routes.sales.get_order", return_value=approved):
             response = self.client.post(

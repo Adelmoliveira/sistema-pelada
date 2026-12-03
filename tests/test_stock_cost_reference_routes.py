@@ -2,6 +2,7 @@
 import re
 import sqlite3
 import unittest
+from contextlib import closing
 from unittest.mock import patch
 
 from tests import test_stock_financial as fixtures
@@ -13,7 +14,7 @@ class CostReferenceRoutesTest(unittest.TestCase):
 
     def setUp(self):
         fixtures.StockFinancialPageTest.setUp(self)
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.executescript(schema_sql())
             db.execute('DELETE FROM restocks')
         self.url='/stock/financial/1/regularize'
@@ -33,7 +34,7 @@ class CostReferenceRoutesTest(unittest.TestCase):
         return data,page
 
     def count(self):
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             return db.execute('SELECT COUNT(*) FROM stock_cost_references').fetchone()[0]
 
     def test_manager_suggestion_confirmation_history_and_estimated_totals(self):
@@ -43,7 +44,7 @@ class CostReferenceRoutesTest(unittest.TestCase):
                      'Sem histórico de aquisição individual','aria-current="page"'):
             self.assertIn(text,page)
         self.assertNotIn('name="confirmed" value="1" required checked',page)
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             before={t:db.execute('SELECT * FROM '+t).fetchall() for t in
                     ('products','restocks','stock_adjustments','cash_movements','sales')}
         self.assertEqual(self.client.post(self.url,data=data).status_code,303)
@@ -51,7 +52,7 @@ class CostReferenceRoutesTest(unittest.TestCase):
         for text in ('Referência regularizada pelo gestor','Valor com custo histórico',
                      'Valor com custo regularizado','Cobertura','R$ 90,00','Estimativa, não valor contábil'):
             self.assertIn(text,page)
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(before,{t:db.execute('SELECT * FROM '+t).fetchall() for t in before})
         data,page=self.fields()
         self.assertIn('Referência vigente',page)
@@ -91,7 +92,7 @@ class CostReferenceRoutesTest(unittest.TestCase):
 
     def test_stale_stock_round_trip_duplicate_and_expired_form(self):
         data,_=self.fields()
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute('UPDATE products SET stock=9 WHERE id=1')
             db.execute('UPDATE products SET stock=10 WHERE id=1')
         response=self.client.post(self.url,data=data)
@@ -108,7 +109,7 @@ class CostReferenceRoutesTest(unittest.TestCase):
         self.assertEqual(self.count(),1)
 
     def test_correctable_purchase_links_existing_flow_and_blocks_override(self):
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute('INSERT INTO restocks(product_id,quantity,unit_cost_cents) VALUES(1,10,0)')
             rid=db.execute('SELECT MAX(id) FROM restocks').fetchone()[0]
         data,page=self.fields()
@@ -132,13 +133,13 @@ class CostReferenceRoutesTest(unittest.TestCase):
     def test_inactive_missing_sports_and_revoked_manager_are_blocked(self):
         data,_=self.fields()
         self.assertEqual(self.client.post('/stock/financial/999/regularize',data=data).status_code,404)
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute('UPDATE products SET active=0 WHERE id=1')
         self.assertEqual(self.client.post(self.url,data=data).status_code,404)
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("UPDATE products SET active=1,category='Material Esportivo' WHERE id=1")
         self.assertEqual(self.client.post(self.url,data=data).status_code,404)
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("UPDATE products SET category='Bar' WHERE id=1")
             db.execute("UPDATE users SET role='staff' WHERE id=1")
         self.assertEqual(self.client.post(self.url,data=data,headers={'Accept':'application/json'}).status_code,403)

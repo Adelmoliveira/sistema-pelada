@@ -1,6 +1,7 @@
 import os
 import sqlite3
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -1299,14 +1300,37 @@ def initialize_sqlite_database(database_path):
         wrapper.close()
     return path
 
+@contextmanager
+def _sqlite_legacy_table_rebuild(connection):
+    """Preserve dependent object names and restore connection PRAGMAs."""
+    previous_foreign_keys = int(connection.execute("PRAGMA foreign_keys").fetchone()[0])
+    previous_legacy_alter_table = int(
+        connection.execute("PRAGMA legacy_alter_table").fetchone()[0]
+    )
+    connection.commit()
+    connection.execute("PRAGMA foreign_keys = OFF")
+    connection.execute("PRAGMA legacy_alter_table = ON")
+    try:
+        yield
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.execute(
+            f"PRAGMA legacy_alter_table = {previous_legacy_alter_table}"
+        )
+        connection.execute(f"PRAGMA foreign_keys = {previous_foreign_keys}")
+
+
 def migrate_payment_method(connection):
     row = connection.execute(
         "SELECT sql FROM sqlite_master WHERE type='table' AND name='sales'"
     ).fetchone()
     if not row or "'Créditos'" in (row[0] or ""):
         return
-    connection.execute("PRAGMA foreign_keys = OFF")
-    connection.executescript("""
+    with _sqlite_legacy_table_rebuild(connection):
+        connection.executescript("""
         BEGIN;
         ALTER TABLE sale_items RENAME TO sale_items_old;
         ALTER TABLE sales RENAME TO sales_old;
@@ -1336,8 +1360,7 @@ def migrate_payment_method(connection):
         CREATE INDEX IF NOT EXISTS idx_sales_created ON sales(created_at);
         CREATE INDEX IF NOT EXISTS idx_items_sale ON sale_items(sale_id);
         COMMIT;
-    """)
-    connection.execute("PRAGMA foreign_keys = ON")
+        """)
 
 def migrate_credit_payment_method(connection):
     """Allow the new credit wallet payment method on existing SQLite databases."""
@@ -1885,9 +1908,24 @@ def init_sqlite(wrapper):
     sale_info = list(conn.execute("PRAGMA table_info(sales)"))
     player_not_null = any(row[1] == "player_id" and int(row[3] or 0) == 1 for row in sale_info)
     if player_not_null:
+        previous_foreign_keys = int(conn.execute("PRAGMA foreign_keys").fetchone()[0])
+        previous_legacy_alter_table = int(
+            conn.execute("PRAGMA legacy_alter_table").fetchone()[0]
+        )
+        # PRAGMA foreign_keys is a no-op while a transaction is active. Isolate
+        # the rebuild so rollback and restoration also work on exceptional paths.
+        conn.commit()
         conn.execute("PRAGMA foreign_keys = OFF")
-        conn.execute("ALTER TABLE sales RENAME TO sales_legacy_event_migration")
-        conn.execute("""CREATE TABLE sales (
+        # Keep dependent foreign keys, views and triggers pointed at ``sales``
+        # while the legacy table is rebuilt.  Modern SQLite otherwise rewrites
+        # those objects to the temporary table name and validates every trigger
+        # during RENAME (including purchase-observation triggers installed
+        # above), which makes upgrades of older schemas fail.
+        conn.execute("PRAGMA legacy_alter_table = ON")
+        try:
+            conn.execute("BEGIN")
+            conn.execute("ALTER TABLE sales RENAME TO sales_legacy_event_migration")
+            conn.execute("""CREATE TABLE sales (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             player_id INTEGER REFERENCES players(id),
             event_id INTEGER REFERENCES bar_events(id),
@@ -1902,16 +1940,27 @@ def init_sqlite(wrapper):
             delivered_at TEXT, delivered_by INTEGER REFERENCES users(id),
             notes TEXT DEFAULT '', receipt_sent_at TEXT, receipt_error TEXT DEFAULT '',
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        )""")
-        old_columns = {row[1] for row in conn.execute("PRAGMA table_info(sales_legacy_event_migration)")}
-        target_columns = ["id", "player_id", "payment_method", "total_cents", "paid", "payment_status",
-                          "mercadopago_order_id", "mercadopago_payment_id", "external_reference", "idempotency_key",
-                          "paid_at", "ready_for_delivery", "delivered_at", "delivered_by", "notes", "receipt_sent_at",
-                          "receipt_error", "created_at"]
-        available = [column for column in target_columns if column in old_columns]
-        conn.execute(f"INSERT INTO sales({','.join(available)}) SELECT {','.join(available)} FROM sales_legacy_event_migration")
-        conn.execute("DROP TABLE sales_legacy_event_migration")
-        conn.execute("PRAGMA foreign_keys = ON")
+            )""")
+            old_columns = {row[1] for row in conn.execute("PRAGMA table_info(sales_legacy_event_migration)")}
+            target_columns = ["id", "player_id", "payment_method", "total_cents", "paid", "payment_status",
+                              "mercadopago_order_id", "mercadopago_payment_id", "external_reference", "idempotency_key",
+                              "paid_at", "ready_for_delivery", "delivered_at", "delivered_by", "notes", "receipt_sent_at",
+                              "receipt_error", "created_at"]
+            available = [column for column in target_columns if column in old_columns]
+            conn.execute(f"INSERT INTO sales({','.join(available)}) SELECT {','.join(available)} FROM sales_legacy_event_migration")
+            conn.execute("DROP TABLE sales_legacy_event_migration")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.execute(
+                f"PRAGMA legacy_alter_table = {previous_legacy_alter_table}"
+            )
+            conn.execute(f"PRAGMA foreign_keys = {previous_foreign_keys}")
+        # Triggers attached directly to the old table are dropped with it.
+        # Recreate only missing observation triggers; schema_sql is idempotent.
+        conn.executescript(schema_sql())
         sale_columns = {row[1] for row in conn.execute("PRAGMA table_info(sales)")}
     for column, definition in {
         "event_id": "INTEGER REFERENCES bar_events(id)",

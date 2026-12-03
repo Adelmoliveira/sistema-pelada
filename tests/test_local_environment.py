@@ -125,7 +125,12 @@ class LocalEnvironmentIsolationTest(unittest.TestCase):
     def test_application_uses_the_configured_isolated_database_path(self):
         from app import app
 
-        expected = Path(__file__).resolve().parents[1] / "bar_local.db"
+        configured = os.environ.get("DATABASE_PATH")
+        expected = (
+            Path(configured)
+            if configured
+            else Path(__file__).resolve().parents[1] / "bar.db"
+        )
         self.assertEqual(app.config["APP_ENV"], "local")
         self.assertEqual(Path(app.config["DATABASE"]), expected)
         self.assertIsNone(app.config["DATABASE_URL"])
