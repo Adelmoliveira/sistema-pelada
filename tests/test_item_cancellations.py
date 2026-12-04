@@ -40,6 +40,29 @@ class ItemCancellationTest(unittest.TestCase):
             'sale_item_id': item or self.snack, 'quantity':quantity,'reason':'Produto não entregue',
             'idempotency_key':key or str(uuid.uuid4()),'confirmed':True,**extra})
 
+    def make_pix(self, *, legacy=False, proven=True):
+        with app.app_context():
+            db = get_db()
+            db.execute(
+                """UPDATE sales SET payment_method='Pix',paid_at=CURRENT_TIMESTAMP,
+                   mercadopago_order_id=?,mercadopago_payment_id=?,external_reference=?
+                   WHERE id=?""",
+                (
+                    'ORDER-PIX' if proven else None,
+                    'PAYMENT-PIX' if proven else None,
+                    'REFERENCE-PIX' if proven else None,
+                    self.sale,
+                ),
+            )
+            if legacy:
+                db.execute('DELETE FROM sale_payment_parts WHERE sale_id=?', (self.sale,))
+            else:
+                db.execute(
+                    "UPDATE sale_payment_parts SET method='Pix' WHERE sale_id=? AND method='Dinheiro'",
+                    (self.sale,),
+                )
+            db.commit()
+
     def snapshot(self):
         with app.app_context():
             db=get_db()
@@ -153,10 +176,85 @@ class ItemCancellationTest(unittest.TestCase):
         self.order(mixed=True)
         self.assertEqual(self.cancel().status_code,200)
 
+    def test_pix_total_cancellation_credits_all_units_and_preserves_payment(self):
+        self.order(quantity=2, delivered_beer=False)
+        self.make_pix()
+        before = self.snapshot()
+        first = self.cancel(item=self.beer_item)
+        second = self.cancel(quantity=2)
+        self.assertEqual((first.status_code, second.status_code), (200, 200))
+        with app.app_context():
+            db = get_db()
+            sale = db.execute(
+                'SELECT payment_status,paid,mercadopago_order_id,mercadopago_payment_id FROM sales WHERE id=?',
+                (self.sale,),
+            ).fetchone()
+            self.assertEqual(tuple(sale), ('approved', 1, 'ORDER-PIX', 'PAYMENT-PIX'))
+            self.assertEqual(db.execute('SELECT balance_cents FROM bar_credit_accounts').fetchone()[0], 3200)
+            self.assertEqual(db.execute('SELECT stock FROM products WHERE id=?', (self.product_id,)).fetchone()[0], 7)
+            self.assertEqual(db.execute('SELECT stock FROM products WHERE id=(SELECT product_id FROM sale_items WHERE id=?)', (self.beer_item,)).fetchone()[0], 10)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM sale_payment_parts WHERE sale_id=? AND method=\'Pix\' AND status=\'approved\'', (self.sale,)).fetchone()[0], 1)
+        self.assertEqual(before['sale_payment_parts'], self.snapshot()['sale_payment_parts'])
+
+    def test_pix_partial_after_delivery_and_successive_cancellations(self):
+        self.order(quantity=3)
+        self.make_pix()
+        self.assertEqual(self.cancel(quantity=1).status_code, 200)
+        self.assertEqual(self.cancel(quantity=1).status_code, 200)
+        self.assertEqual(self.cancel(item=self.beer_item).status_code, 409)
+        feed = self.client.get('/orders/feed').get_json()['pending'][0]
+        snack = next(item for item in feed['items'] if item['id'] == self.snack)
+        self.assertEqual((snack['quantity'], snack['pending_quantity'], snack['canceled_quantity']), (1, 1, 2))
+        self.assertFalse(feed['cancellation_block_reason'])
+        self.assertEqual(self.client.post(f'/orders/{self.sale}/deliver', json={}).status_code, 200)
+
+    def test_pix_divergent_composition_is_blocked(self):
+        self.order()
+        self.make_pix()
+        with app.app_context():
+            db = get_db()
+            db.execute('UPDATE sale_payment_parts SET amount_cents=amount_cents-1 WHERE sale_id=?', (self.sale,))
+            db.commit()
+        response = self.cancel()
+        self.assertEqual(response.status_code, 409)
+        self.assertIn('divergente', response.get_json()['error'])
+
+    def test_legacy_pix_with_strong_evidence_is_supported_without_backfill(self):
+        self.order(quantity=2)
+        self.make_pix(legacy=True, proven=True)
+        self.assertEqual(self.cancel(quantity=1).status_code, 200)
+        self.assertEqual(self.cancel(quantity=1).status_code, 200)
+        with app.app_context():
+            db = get_db()
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM sale_payment_parts WHERE sale_id=?', (self.sale,)).fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM bar_credit_transactions WHERE sale_id=? AND type='REFUND'", (self.sale,)).fetchone()[0], 2)
+
+    def test_legacy_pix_without_evidence_or_with_incompatible_refund_is_blocked(self):
+        self.order()
+        self.make_pix(legacy=True, proven=False)
+        response = self.cancel()
+        self.assertEqual(response.status_code, 409)
+        self.assertIn('Pix legado', response.get_json()['error'])
+        self.make_pix(legacy=True, proven=True)
+        with app.app_context():
+            db = get_db()
+            db.execute(
+                """INSERT INTO bar_credit_accounts(player_id,balance_cents) VALUES(?,100)
+                   ON CONFLICT(player_id) DO UPDATE SET balance_cents=100""",
+                (self.player_id,),
+            )
+            db.execute("""INSERT INTO bar_credit_transactions
+                (player_id,type,amount_cents,balance_after_cents,description,sale_id,created_by)
+                VALUES(?,'REFUND',100,100,'restituição incompatível',?,?)""", (self.player_id, self.sale, self.user_id))
+            db.commit()
+        response = self.cancel()
+        self.assertEqual(response.status_code, 409)
+        self.assertIn('Pix legado', response.get_json()['error'])
+
     def test_unsupported_mixed_and_unpaid_blocked(self):
         self.order(mixed=True)
         with app.app_context():
-            db=get_db();db.execute("UPDATE sale_payment_parts SET method='Pix' WHERE sale_id=? AND method='Dinheiro'",(self.sale,));db.commit()
+            db=get_db();db.execute("UPDATE sale_payment_parts SET status='pending' WHERE sale_id=? AND method='Dinheiro'",(self.sale,));db.commit()
         self.assertEqual(self.cancel().status_code,409)
         with app.app_context():
             db=get_db();db.execute('UPDATE sales SET paid=0 WHERE id=?',(self.sale,));db.commit()
