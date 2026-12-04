@@ -93,7 +93,7 @@ class PaymentProviderAccountService:
         if row is None:
             activated_before = self.db.execute(
                 """SELECT 1 FROM payment_provider_audit
-                   WHERE provider=? AND action='activate' AND success=1 LIMIT 1""",
+                   WHERE provider=? AND action='activate' AND success=TRUE LIMIT 1""",
                 (PROVIDER,),
             ).fetchone()
             if activated_before:
