@@ -35,9 +35,9 @@ class PostgresItemCancellationTest(unittest.TestCase):
             self.actor=db.execute("INSERT INTO users(username,name,password_hash,role) VALUES('test','Test','hash','staff')").lastrowid
             self.player=db.execute("INSERT INTO players(name) VALUES('Player')").lastrowid
             self.product=db.execute("INSERT INTO products(name,category,stock,price_cents) VALUES('Snack','Bar',4,1200)").lastrowid
-            self.sale=db.execute("INSERT INTO sales(player_id,payment_method,total_cents,paid,payment_status,ready_for_delivery) VALUES(?,'Dinheiro',1200,1,'approved',1)",(self.player,)).lastrowid
+            self.sale=db.execute("INSERT INTO sales(player_id,payment_method,total_cents,paid,payment_status,ready_for_delivery,paid_at,mercadopago_order_id,mercadopago_payment_id,external_reference) VALUES(?,'Pix',1200,1,'approved',1,CURRENT_TIMESTAMP,'ORDER-PG','PAYMENT-PG','REFERENCE-PG')",(self.player,)).lastrowid
             self.item=db.execute('INSERT INTO sale_items(sale_id,product_id,quantity,unit_price_cents) VALUES(?,?,1,1200)',(self.sale,self.product)).lastrowid
-            db.execute("INSERT INTO sale_payment_parts(sale_id,method,amount_cents,status) VALUES(?,'Dinheiro',1200,'approved')",(self.sale,))
+            db.execute("INSERT INTO sale_payment_parts(sale_id,method,amount_cents,status) VALUES(?,'Pix',1200,'approved')",(self.sale,))
             db.commit()
         finally: db.close()
 
@@ -119,6 +119,29 @@ class PostgresItemCancellationTest(unittest.TestCase):
             self.assertEqual(db.execute('SELECT balance_cents FROM bar_credit_accounts').fetchone()[0],1500)
             self.assertEqual(db.execute('SELECT SUM(amount_cents) FROM bar_credit_transactions').fetchone()[0],1500)
         finally:db.close()
+
+    def test_delivery_and_pix_cancellation_are_serialized(self):
+        barrier=Barrier(2)
+        def cancellation():
+            barrier.wait()
+            try:self.cancel();return 'canceled'
+            except ValueError:return 'blocked'
+        def delivery():
+            db=self.connect()
+            try:
+                barrier.wait()
+                with db:
+                    db.execute('SELECT id FROM sales WHERE id=? FOR UPDATE',(self.sale,)).fetchone()
+                    item=db.execute('SELECT id,quantity FROM sale_items_net WHERE id=?',(self.item,)).fetchone()
+                    if not item or int(item['quantity'] or 0)<=0:return 'blocked'
+                    operation=db.execute('INSERT INTO sale_delivery_operations(sale_id,delivered_by) VALUES(?,?)',(self.sale,self.actor)).lastrowid
+                    db.execute('INSERT INTO sale_item_deliveries(delivery_operation_id,sale_item_id,quantity,delivered_by) VALUES(?,?,1,?)',(operation,self.item,self.actor))
+                return 'delivered'
+            finally:db.close()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results=[pool.submit(cancellation),pool.submit(delivery)]
+            outcomes=[future.result() for future in results]
+        self.assertEqual(sum(outcome in {'canceled','delivered'} for outcome in outcomes),1)
 
     def test_prepared_select_only_audit_scripts(self):
         # Execute only against this disposable synthetic schema, never production.

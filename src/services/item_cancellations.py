@@ -4,6 +4,65 @@ from src.services.bar_installment_reconciliation import has_bar_plan
 from src.services.bar_credits import _audit, _lock_credit_account, ensure_account
 
 
+SUPPORTED_PAYMENT_METHODS = {'Dinheiro', 'Créditos', 'Pix'}
+
+
+def _legacy_pix_payment_is_proven(db, sale):
+    """Accept legacy Pix only when local immutable evidence is unambiguous."""
+    identifiers = (
+        sale['mercadopago_order_id'],
+        sale['mercadopago_payment_id'],
+        sale['external_reference'],
+        sale['paid_at'],
+    )
+    if not all(str(value or '').strip() for value in identifiers):
+        return False
+    if db.execute(
+        'SELECT 1 FROM bar_credit_reservations WHERE sale_id=? LIMIT 1',
+        (sale['id'],),
+    ).fetchone():
+        return False
+    if db.execute(
+        """SELECT 1 FROM bar_credit_transactions
+           WHERE sale_id=? AND type='CONSUMPTION' LIMIT 1""",
+        (sale['id'],),
+    ).fetchone():
+        return False
+    incompatible_refund = db.execute(
+        """SELECT 1 FROM bar_credit_transactions t
+           LEFT JOIN sale_item_cancellations c
+             ON c.credit_transaction_id=t.id AND c.sale_id=t.sale_id
+           WHERE t.sale_id=? AND t.type='REFUND'
+             AND (c.id IS NULL OR c.amount_cents<>t.amount_cents)
+           LIMIT 1""",
+        (sale['id'],),
+    ).fetchone()
+    return incompatible_refund is None
+
+
+def _validate_payment_composition(db, sale):
+    parts = db.execute(
+        'SELECT * FROM sale_payment_parts WHERE sale_id=?', (sale['id'],)
+    ).fetchall()
+    if parts:
+        if (sale['payment_method'] not in SUPPORTED_PAYMENT_METHODS
+                or any(p['status'] != 'approved' or p['method'] not in SUPPORTED_PAYMENT_METHODS for p in parts)
+                or sum(int(p['amount_cents'] or 0) for p in parts) != int(sale['total_cents'])):
+            raise ValueError(
+                'Composição financeira divergente; revisão administrativa necessária.'
+            )
+        return
+    if sale['payment_method'] == 'Pix':
+        if not _legacy_pix_payment_is_proven(db, sale):
+            raise ValueError(
+                'Pix legado sem comprovação financeira suficiente; revisão administrativa necessária.'
+            )
+        return
+    raise ValueError(
+        'Pedido legado sem composição financeira comprovada; revisão administrativa necessária.'
+    )
+
+
 def cancellation_state(db, sale):
     """Conservative eligibility: ambiguous historical payments/pricing stay manual."""
     if not sale or not sale['player_id']:
@@ -18,11 +77,7 @@ def cancellation_state(db, sale):
         raise ValueError('Pedido finalizado ou com entrega histórica; cancelamento automático bloqueado.')
     if db.execute('SELECT 1 FROM sale_cancellations WHERE sale_id=?', (sale['id'],)).fetchone():
         raise ValueError('Pedido já cancelado.')
-    parts = db.execute('SELECT * FROM sale_payment_parts WHERE sale_id=?', (sale['id'],)).fetchall()
-    if (sale['payment_method'] not in ('Dinheiro', 'Créditos') or not parts
-            or any(p['status'] != 'approved' or p['method'] not in ('Dinheiro', 'Créditos') for p in parts)
-            or sum(p['amount_cents'] for p in parts) != sale['total_cents']):
-        raise ValueError('Composição financeira não suportada com segurança; revisão administrativa necessária.')
+    _validate_payment_composition(db, sale)
     invalid_delivery = db.execute('''SELECT 1 FROM sale_item_deliveries d
         JOIN sale_items i ON i.id=d.sale_item_id
         LEFT JOIN sale_item_delivery_restorations r ON r.delivery_id=d.id
