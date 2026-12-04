@@ -206,10 +206,39 @@ class StaticPixPolicyIntegrationTest(unittest.TestCase):
         self.assertIn("gpcta.com.br", cron_message.as_string())
 
     def test_policy_query_failure_raises_instead_of_falling_back(self):
-        db = Mock()
-        db.execute.side_effect = RuntimeError("database unavailable")
+        class AbortedPostgresTransaction:
+            def __init__(self):
+                self.aborted = False
+                self.commands = []
+
+            def execute(self, sql, params=()):
+                command = " ".join(sql.split())
+                self.commands.append(command)
+                if command.startswith("ROLLBACK TO SAVEPOINT"):
+                    self.aborted = False
+                    return self
+                if self.aborted:
+                    raise RuntimeError("current transaction is aborted")
+                if "FROM payment_provider_audit" in command:
+                    self.aborted = True
+                    raise RuntimeError("simulated PostgreSQL statement failure")
+                return self
+
+            def fetchone(self):
+                return None
+
+        db = AbortedPostgresTransaction()
         with self.assertRaises(StaticPixPolicyError):
             legacy_static_pix_blocked(db)
+        self.assertFalse(db.aborted)
+        db.execute("SELECT 1")
+        audit_query = next(
+            sql for sql in db.commands if "FROM payment_provider_audit" in sql
+        )
+        self.assertIn("success=TRUE", audit_query)
+        self.assertNotIn("success=1", audit_query)
+        self.assertIn("ROLLBACK TO SAVEPOINT static_pix_policy", db.commands)
+        self.assertIn("RELEASE SAVEPOINT static_pix_policy", db.commands)
 
     def test_safe_template_contains_only_official_payment_destination(self):
         self.assertIn("https://gpcta.com.br", SAFE_REMINDER_BODY)

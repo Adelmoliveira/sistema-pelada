@@ -82,6 +82,27 @@ class PaymentProviderAccountServiceTests(unittest.TestCase):
                 actor_user_id=self.actor_id,
             )
 
+    def test_activation_history_query_uses_postgresql_boolean_literal(self):
+        statements = []
+        original_execute = self.db.execute
+
+        def recording_execute(sql, params=()):
+            statements.append(" ".join(sql.split()))
+            return original_execute(sql, params)
+
+        self.db.execute = recording_execute
+        try:
+            resolved = self.service.resolve_for_new_charge()
+        finally:
+            self.db.execute = original_execute
+
+        audit_query = next(
+            sql for sql in statements if "FROM payment_provider_audit" in sql
+        )
+        self.assertIn("success=TRUE", audit_query)
+        self.assertNotIn("success=1", audit_query)
+        self.assertTrue(resolved.is_legacy)
+
     def test_active_account_is_selected_for_new_charges(self):
         account_id = self.ready_account()
         self.service.activate_account(account_id, actor_user_id=self.actor_id)

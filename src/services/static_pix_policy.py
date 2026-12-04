@@ -26,10 +26,14 @@ Diretoria do GPCTA."""
 
 def legacy_static_pix_blocked(db):
     """Return the permanent fail-closed decision derived from server state."""
+    savepoint = "static_pix_policy"
+    savepoint_created = False
     try:
+        db.execute(f"SAVEPOINT {savepoint}")
+        savepoint_created = True
         marker = db.execute(
             """SELECT 1 FROM payment_provider_audit
-               WHERE provider='mercadopago' AND action='activate' AND success=1
+               WHERE provider='mercadopago' AND action='activate' AND success=TRUE
                LIMIT 1"""
         ).fetchone()
         active = db.execute(
@@ -37,9 +41,14 @@ def legacy_static_pix_blocked(db):
                WHERE provider='mercadopago' AND status='active' LIMIT 1"""
         ).fetchone()
     except Exception as exc:
+        if savepoint_created:
+            db.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+            db.execute(f"RELEASE SAVEPOINT {savepoint}")
         raise StaticPixPolicyError(
             "Não foi possível verificar com segurança a política do Pix legado."
         ) from exc
+    else:
+        db.execute(f"RELEASE SAVEPOINT {savepoint}")
     return bool(marker or active)
 
 
