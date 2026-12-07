@@ -756,6 +756,17 @@ class ManagerMessagesRoutesTest(unittest.TestCase):
         self.assertEqual(self.client.get('/mensagens/nao-lidas').get_json(),{'count':0})
         self.assertNotIn('2026-11-03 11:00:00',self.client.get('/mensagens').get_data(as_text=True))
 
+    def test_mark_read_is_idempotent_and_uses_postgres_compatible_timestamp_cast(self):
+        message_id=self.add_message(self.manager)
+        self.login(self.manager)
+        self.assertEqual(self.client.post(f'/mensagens/{message_id}/ler').status_code,303)
+        first_read_at=self.message(message_id)['read_at']
+        self.assertIsNotNone(first_read_at)
+        self.assertEqual(self.client.post(f'/mensagens/{message_id}/ler').status_code,303)
+        self.assertEqual(self.message(message_id)['read_at'],first_read_at)
+        route_source=Path('src/routes/auth.py').read_text(encoding='utf-8')
+        self.assertIn('COALESCE(read_at,CAST(CURRENT_TIMESTAMP AS TEXT))',route_source)
+
     def test_other_manager_message_is_hidden_and_idor_returns_404(self):
         other=self.add_manager()
         own=self.add_message(self.manager,title='Minha mensagem')

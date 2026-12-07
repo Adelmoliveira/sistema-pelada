@@ -495,7 +495,8 @@ def manager_messages_unread_count():
 def read_manager_message(message_id):
     db = get_db()
     result = db.execute(
-        """UPDATE purchase_alert_messages SET read_at=COALESCE(read_at,CURRENT_TIMESTAMP)
+        """UPDATE purchase_alert_messages
+           SET read_at=COALESCE(read_at,CAST(CURRENT_TIMESTAMP AS TEXT))
            WHERE id=? AND user_id=? AND deleted_at IS NULL""",
         (message_id, g.user["id"]),
     )

@@ -62,3 +62,13 @@ const event={preventDefault(){}};
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
         self.assertIn('id="cancel-item-success"',source)
         self.assertIn('aria-live="polite"',source)
+
+    def test_cancel_control_is_touch_sized_icon_and_keeps_confirmation_flow(self):
+        source=Path('templates/orders.html').read_text(encoding='utf-8')
+        self.assertIn('min-width:44px;min-height:44px',source)
+        self.assertIn('cancel-item cancel-item-icon',source)
+        self.assertIn('title="Cancelar item" aria-label="Cancelar item"',source)
+        self.assertIn('<circle cx="12" cy="12" r="9"></circle>',source)
+        self.assertNotIn('data-item-id="${item.id}">Cancelar item</button>',source)
+        self.assertIn("cancelDialog.showModal()",source)
+        self.assertIn("cancelForm.addEventListener('submit'",source)
