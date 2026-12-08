@@ -313,6 +313,237 @@ class PaymentProviderAccountServiceTests(unittest.TestCase):
         self.assertEqual(count, 0)
 
 
+    def test_disable_unused_account(self):
+        account_id = self.ready_account()
+        self.service.disable_account(
+            account_id, actor_user_id=self.actor_id
+        )
+        account = self.db.execute(
+            "SELECT * FROM payment_provider_accounts WHERE id=?",
+            (account_id,),
+        ).fetchone()
+        self.assertEqual(account["status"], "disabled")
+        self.assertEqual(account["deactivated_by"], self.actor_id)
+        self.assertIsNotNone(account["deactivated_at"])
+        self.assertTrue(self.service.resolve_for_new_charge().is_legacy)
+
+    def test_disable_failed_validation(self):
+        account_id = self.create_account()
+        self.service.record_identity_validation(
+            account_id, actor_user_id=self.actor_id, success=False
+        )
+        self.service.disable_account(
+            account_id, actor_user_id=self.actor_id
+        )
+        row = self.db.execute(
+            "SELECT status FROM payment_provider_accounts WHERE id=?",
+            (account_id,),
+        ).fetchone()
+        self.assertEqual(row["status"], "disabled")
+
+    def test_disable_active_account_is_rejected(self):
+        account_id = self.ready_account()
+        self.service.activate_account(
+            account_id, actor_user_id=self.actor_id
+        )
+        with self.assertRaises(PaymentProviderAccountStateError):
+            self.service.disable_account(
+                account_id, actor_user_id=self.actor_id
+            )
+        self.assertEqual(
+            self.service.resolve_for_new_charge().account_id,
+            account_id,
+        )
+
+    def test_disable_historical_account_is_rejected(self):
+        old_id = self.ready_account("Antiga")
+        self.service.activate_account(
+            old_id, actor_user_id=self.actor_id
+        )
+        new_id = self.ready_account("Nova")
+        self.service.activate_account(
+            new_id, actor_user_id=self.actor_id
+        )
+        with self.assertRaises(PaymentProviderAccountStateError):
+            self.service.disable_account(
+                old_id, actor_user_id=self.actor_id
+            )
+        self.assertEqual(
+            self.service.resolve_for_existing_charge(old_id).account_id,
+            old_id,
+        )
+
+    def test_disable_account_with_sale_is_rejected(self):
+        account_id = self.ready_account()
+        player_id = self.db.execute(
+            "INSERT INTO players(name) VALUES('Pagador')"
+        ).lastrowid
+        self.db.execute(
+            """INSERT INTO sales
+               (player_id,payment_method,total_cents,paid,
+                payment_status,provider_account_id)
+               VALUES(?,'Pix',300,0,'creating',?)""",
+            (player_id, account_id),
+        )
+        with self.assertRaises(PaymentProviderAccountStateError):
+            self.service.disable_account(
+                account_id, actor_user_id=self.actor_id
+            )
+
+    def test_disable_account_with_topup_is_rejected(self):
+        account_id = self.ready_account()
+        player_id = self.db.execute(
+            "INSERT INTO players(name) VALUES('Pagador')"
+        ).lastrowid
+        self.db.execute(
+            """INSERT INTO bar_credit_topups
+               (player_id,amount_cents,payment_status,provider_account_id)
+               VALUES(?,1000,'creating',?)""",
+            (player_id, account_id),
+        )
+        with self.assertRaises(PaymentProviderAccountStateError):
+            self.service.disable_account(
+                account_id, actor_user_id=self.actor_id
+            )
+
+    def test_duplicate_identity_is_rejected(self):
+        original = self.ready_account("Original")
+        duplicate = self.create_account("Duplicada")
+        with self.assertRaises(PaymentProviderAccountStateError):
+            self.service.record_identity_validation(
+                duplicate,
+                actor_user_id=self.actor_id,
+                success=True,
+                provider_user_id=f"provider-{original}",
+            )
+        row = self.db.execute(
+            "SELECT status FROM payment_provider_accounts WHERE id=?",
+            (original,),
+        ).fetchone()
+        self.assertEqual(row["status"], "validated")
+
+    def test_identity_can_be_registered_after_exclusion(self):
+        original = self.ready_account("Original")
+        self.service.disable_account(
+            original, actor_user_id=self.actor_id
+        )
+        replacement = self.create_account("Substituta")
+        self.service.record_identity_validation(
+            replacement,
+            actor_user_id=self.actor_id,
+            success=True,
+            provider_user_id=f"provider-{original}",
+        )
+        row = self.db.execute(
+            "SELECT status FROM payment_provider_accounts WHERE id=?",
+            (replacement,),
+        ).fetchone()
+        self.assertEqual(row["status"], "validated")
+
+    def test_disable_preserves_credentials_and_audit(self):
+        account_id = self.ready_account()
+        before = dict(self.db.execute(
+            "SELECT * FROM payment_provider_credentials WHERE account_id=?",
+            (account_id,),
+        ).fetchone())
+
+        self.service.disable_account(
+            account_id, actor_user_id=self.actor_id
+        )
+
+        after = dict(self.db.execute(
+            "SELECT * FROM payment_provider_credentials WHERE account_id=?",
+            (account_id,),
+        ).fetchone())
+        self.assertEqual(before, after)
+
+        audit = self.db.execute(
+            """SELECT action,success,details_json
+               FROM payment_provider_audit
+               WHERE account_id=? ORDER BY id DESC LIMIT 1""",
+            (account_id,),
+        ).fetchone()
+        self.assertEqual(audit["action"], "deactivate")
+        self.assertTrue(audit["success"])
+        self.assertIn("soft_delete", audit["details_json"])
+
+    def test_disable_twice_is_rejected(self):
+        account_id = self.ready_account()
+        self.service.disable_account(
+            account_id, actor_user_id=self.actor_id
+        )
+        with self.assertRaises(PaymentProviderAccountStateError):
+            self.service.disable_account(
+                account_id, actor_user_id=self.actor_id
+            )
+
+
+    def test_disable_account_with_bar_installment_is_rejected(self):
+        account_id = self.ready_account()
+
+        # Simulate the PostgreSQL-only table in isolated SQLite.
+        self.db.execute(
+            """CREATE TABLE IF NOT EXISTS
+               bar_installment_payment_attempts (
+                   id INTEGER PRIMARY KEY,
+                   provider_account_id INTEGER
+                   REFERENCES payment_provider_accounts(id)
+               )"""
+        )
+
+        self.db.execute(
+            """INSERT INTO bar_installment_payment_attempts
+               (provider_account_id) VALUES(?)""",
+            (account_id,),
+        )
+
+        with self.assertRaises(PaymentProviderAccountStateError):
+            self.service.disable_account(
+                account_id, actor_user_id=self.actor_id
+            )
+
+        account = self.db.execute(
+            "SELECT status FROM payment_provider_accounts WHERE id=?",
+            (account_id,),
+        ).fetchone()
+
+        self.assertEqual(account["status"], "validated")
+
+    def test_disable_account_with_sports_installment_is_rejected(self):
+        account_id = self.ready_account()
+
+        # Minimal isolated fixture for the financial link.
+        self.db.execute(
+            "DROP TABLE sports_installment_payment_attempts"
+        )
+
+        self.db.execute(
+            """CREATE TABLE sports_installment_payment_attempts (
+                   id INTEGER PRIMARY KEY,
+                   provider_account_id INTEGER
+                   REFERENCES payment_provider_accounts(id)
+               )"""
+        )
+
+        self.db.execute(
+            """INSERT INTO sports_installment_payment_attempts
+               (provider_account_id) VALUES(?)""",
+            (account_id,),
+        )
+
+        with self.assertRaises(PaymentProviderAccountStateError):
+            self.service.disable_account(
+                account_id, actor_user_id=self.actor_id
+            )
+
+        account = self.db.execute(
+            "SELECT status FROM payment_provider_accounts WHERE id=?",
+            (account_id,),
+        ).fetchone()
+
+        self.assertEqual(account["status"], "validated")
+
+
 class PaymentProviderAccountConcurrencyTests(unittest.TestCase):
     def test_concurrent_activations_preserve_single_active_account(self):
         with tempfile.TemporaryDirectory() as tempdir:

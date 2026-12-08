@@ -125,7 +125,16 @@ def _masked_email(value):
 def _validation_attempts_exceeded(db, actor_user_id):
     rows = db.execute(
         """SELECT created_at FROM payment_provider_audit
-           WHERE actor_user_id=? AND action IN ('create','validate','validation_failed')
+           WHERE actor_user_id=?
+             AND (
+                 action IN ('create','validate','validation_failed')
+                 OR (
+                     action='change_attempt'
+                     AND success=FALSE
+                     AND CAST(details_json AS TEXT)
+                         LIKE '%"registration_rejected"%'
+                 )
+             )
            ORDER BY id DESC LIMIT ?""",
         (actor_user_id, MAX_VALIDATION_ATTEMPTS),
     ).fetchall()
@@ -175,7 +184,16 @@ def dashboard():
     active = next((account for account in accounts if account["status"] == "active"), None)
     return render_template(
         "payment_provider_accounts.html",
-        accounts=accounts,
+        accounts=[
+            account for account in accounts
+            if account["status"] != "disabled"
+            or request.args.get("excluidas") == "1"
+        ],
+        show_disabled=request.args.get("excluidas") == "1",
+        disabled_count=sum(
+            1 for account in accounts
+            if account["status"] == "disabled"
+        ),
         active_account=active,
         audit=audit,
         managers=managers,
@@ -215,41 +233,60 @@ def create_and_validate():
     access_token = request.form.get("access_token", "")
     webhook_secret = request.form.get("webhook_secret", "")
     try:
-        account_id = service.create_account(
-            display_name=request.form.get("display_name", ""),
-            access_token=access_token,
-            webhook_secret=webhook_secret,
-            actor_user_id=g.user["id"],
-            request_id=_request_id(),
-            source_ip=_source_ip(),
-        )
         try:
             identity = get_current_user(access_token)
             provider_user_id = str(identity.get("id") or "").strip()
             if not provider_user_id:
-                raise MercadoPagoError("Identidade ausente na resposta do provedor.")
-            service.record_identity_validation(
-                account_id,
-                actor_user_id=g.user["id"],
-                success=True,
-                provider_user_id=provider_user_id,
-                provider_email_masked=_masked_email(identity.get("email")),
-                request_id=_request_id(),
-                source_ip=_source_ip(),
-            )
-            flash("Conta cadastrada e identidade recebedora validada.", "success")
+                raise MercadoPagoError("Identidade ausente.")
         except MercadoPagoError:
-            service.record_identity_validation(
-                account_id,
+            identity = None
+
+        with service._transaction():
+            account_id = service.create_account(
+                display_name=request.form.get("display_name", ""),
+                access_token=access_token,
+                webhook_secret=webhook_secret,
                 actor_user_id=g.user["id"],
-                success=False,
                 request_id=_request_id(),
                 source_ip=_source_ip(),
             )
-            flash("O Mercado Pago não validou o Access Token informado.", "danger")
+
+            if identity is not None:
+                service.record_identity_validation(
+                    account_id,
+                    actor_user_id=g.user["id"],
+                    success=True,
+                    provider_user_id=provider_user_id,
+                    provider_email_masked=_masked_email(identity.get("email")),
+                    request_id=_request_id(),
+                    source_ip=_source_ip(),
+                )
+            else:
+                service.record_identity_validation(
+                    account_id,
+                    actor_user_id=g.user["id"],
+                    success=False,
+                    request_id=_request_id(),
+                    source_ip=_source_ip(),
+                )
+
+        if identity is not None:
+            flash("Conta cadastrada e identidade recebedora validada.", "success")
+        else:
+            flash("O Mercado Pago nao validou o Access Token informado.", "danger")
         db.commit()
     except Exception as exc:
         db.rollback()
+
+        service.record_administrative_attempt(
+            actor_user_id=g.user["id"],
+            operation="registration_rejected",
+            success=False,
+            request_id=_request_id(),
+            source_ip=_source_ip(),
+        )
+        db.commit()
+
         # Configuration/state messages are safe and contain no provider data;
         # unexpected errors remain generic and are never logged with form data.
         from src.services.payment_provider_accounts import PaymentProviderAccountError
@@ -310,6 +347,102 @@ def transfer_authority():
         get_db().commit()
         flash("Não foi possível transferir a autorização.", "danger")
         return redirect(url_for("payment_provider_accounts.dashboard"), code=303)
+
+
+@bp.post("/<int:account_id>/excluir")
+@account_admin_required
+@no_store
+def disable_account(account_id):
+    _feature_required()
+    db = get_db()
+    service = _service()
+    actor_id = g.user["id"]
+
+    attempts = db.execute(
+        """SELECT created_at FROM payment_provider_audit
+           WHERE actor_user_id=? AND action='change_attempt'
+             AND success=FALSE
+           ORDER BY id DESC LIMIT ?""",
+        (actor_id, MAX_VALIDATION_ATTEMPTS),
+    ).fetchall()
+
+    threshold = datetime.now(timezone.utc) - VALIDATION_WINDOW
+    recent = 0
+
+    for row in attempts:
+        value = row["created_at"]
+        try:
+            parsed = (
+                value if isinstance(value, datetime)
+                else datetime.fromisoformat(str(value))
+            )
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            if parsed >= threshold:
+                recent += 1
+        except (TypeError, ValueError):
+            continue
+
+    if recent >= MAX_VALIDATION_ATTEMPTS:
+        return "Limite temporario de tentativas atingido.", 429
+
+    if not _reauthenticate(request.form.get("current_password")):
+        service.record_administrative_attempt(
+            actor_user_id=actor_id,
+            operation="reauthenticate",
+            success=False,
+            request_id=_request_id(),
+            source_ip=_source_ip(),
+        )
+        db.commit()
+        flash("Senha atual invalida.", "danger")
+        return redirect(
+            url_for("payment_provider_accounts.dashboard"),
+            code=303,
+        )
+
+    from src.services.payment_provider_accounts import (
+        PaymentProviderAccountError,
+    )
+
+    try:
+        service.disable_account(
+            account_id,
+            actor_user_id=actor_id,
+            request_id=_request_id(),
+            source_ip=_source_ip(),
+        )
+        db.commit()
+        flash("Conta excluida com sucesso.", "success")
+
+    except Exception as exc:
+        db.rollback()
+
+        account = db.execute(
+            """SELECT id FROM payment_provider_accounts
+               WHERE id=? AND provider='mercadopago'""",
+            (account_id,),
+        ).fetchone()
+
+        service.record_administrative_attempt(
+            actor_user_id=actor_id,
+            operation="disable_account",
+            success=False,
+            account_id=account["id"] if account else None,
+            request_id=_request_id(),
+            source_ip=_source_ip(),
+        )
+        db.commit()
+
+        if isinstance(exc, PaymentProviderAccountError):
+            flash(str(exc), "danger")
+        else:
+            flash("Nao foi possivel excluir a conta.", "danger")
+
+    return redirect(
+        url_for("payment_provider_accounts.dashboard"),
+        code=303,
+    )
 
 
 @bp.post("/<int:account_id>/ativar")

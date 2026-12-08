@@ -114,7 +114,8 @@ def select_candidate(db, payload, data_id):
     if provider_user_id:
         rows = db.execute(
             """SELECT id FROM payment_provider_accounts
-               WHERE provider='mercadopago' AND provider_user_id=?""",
+               WHERE provider='mercadopago' AND provider_user_id=?
+                 AND status IN ('validated','active','historical')""",
             (provider_user_id,),
         ).fetchall()
         if len(rows) == 1:

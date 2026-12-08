@@ -387,5 +387,224 @@ class PaymentProviderAccountAdminTests(unittest.TestCase):
             self.assertEqual((audit["action"], audit["previous_user_id"]), ("recovery", self.manager_id))
 
 
+    def create_validated_test_account(self):
+        with patch(
+            "src.routes.payment_provider_accounts.get_current_user"
+        ) as identity:
+            identity.return_value = {
+                "id": 987654,
+                "email": "director@example.com",
+            }
+            response = self.client.post(
+                "/administracao/mercado-pago/validar",
+                data=self.valid_form(self.csrf()),
+            )
+            self.assertEqual(response.status_code, 303)
+
+        account = self.query_one(
+            "SELECT id,status FROM payment_provider_accounts "
+            "ORDER BY id DESC LIMIT 1"
+        )
+        self.assertEqual(account["status"], "validated")
+        return account["id"]
+
+    def test_admin_can_disable_account(self):
+        account_id = self.create_validated_test_account()
+        response = self.client.post(
+            f"/administracao/mercado-pago/{account_id}/excluir",
+            data={
+                "csrf_token": self.csrf(),
+                "current_password": "senha-segura",
+            },
+        )
+        self.assertEqual(response.status_code, 303)
+        account = self.query_one(
+            "SELECT status FROM payment_provider_accounts WHERE id=?",
+            (account_id,),
+        )
+        self.assertEqual(account["status"], "disabled")
+
+    def test_disable_requires_correct_password(self):
+        account_id = self.create_validated_test_account()
+        response = self.client.post(
+            f"/administracao/mercado-pago/{account_id}/excluir",
+            data={
+                "csrf_token": self.csrf(),
+                "current_password": "wrong",
+            },
+        )
+        self.assertEqual(response.status_code, 303)
+        account = self.query_one(
+            "SELECT status FROM payment_provider_accounts WHERE id=?",
+            (account_id,),
+        )
+        self.assertEqual(account["status"], "validated")
+
+    def test_disable_requires_csrf(self):
+        account_id = self.create_validated_test_account()
+        self.client.post(
+            f"/administracao/mercado-pago/{account_id}/excluir",
+            data={"current_password": "senha-segura"},
+        )
+        account = self.query_one(
+            "SELECT status FROM payment_provider_accounts WHERE id=?",
+            (account_id,),
+        )
+        self.assertEqual(account["status"], "validated")
+
+    def test_disable_requires_specific_permission(self):
+        account_id = self.create_validated_test_account()
+        self.login(self.other_manager_id)
+        with self.client.session_transaction() as session:
+            session["csrf_token"] = "test-csrf-token"
+
+        from flask_wtf.csrf import generate_csrf
+
+        with app.test_request_context():
+            from flask import session
+            session["csrf_token"] = "test-csrf-token"
+            token = generate_csrf()
+
+        response = self.client.post(
+            f"/administracao/mercado-pago/{account_id}/excluir",
+            data={
+                "csrf_token": token,
+                "current_password": "outra-senha",
+            },
+            headers={"Accept": "application/json"},
+        )
+        self.assertEqual(response.status_code, 403)
+        account = self.query_one(
+            "SELECT status FROM payment_provider_accounts WHERE id=?",
+            (account_id,),
+        )
+        self.assertEqual(account["status"], "validated")
+
+    def test_disabled_account_is_hidden_by_default(self):
+        account_id = self.create_validated_test_account()
+        self.client.post(
+            f"/administracao/mercado-pago/{account_id}/excluir",
+            data={
+                "csrf_token": self.csrf(),
+                "current_password": "senha-segura",
+            },
+        )
+        normal = self.client.get(
+            "/administracao/mercado-pago"
+        ).get_data(as_text=True)
+        excluded = self.client.get(
+            "/administracao/mercado-pago?excluidas=1"
+        ).get_data(as_text=True)
+
+        self.assertNotIn("Diretoria futura", normal)
+        self.assertIn("Diretoria futura", excluded)
+
+    def test_duplicate_registration_leaves_no_pending_account(self):
+        self.create_validated_test_account()
+
+        with patch(
+            "src.routes.payment_provider_accounts.get_current_user"
+        ) as identity:
+            identity.return_value = {
+                "id": 987654,
+                "email": "director@example.com",
+            }
+            data = self.valid_form(self.csrf())
+            data["display_name"] = "Cadastro duplicado"
+            response = self.client.post(
+                "/administracao/mercado-pago/validar",
+                data=data,
+            )
+            self.assertEqual(response.status_code, 303)
+
+        count = self.query_one(
+            "SELECT COUNT(*) AS total FROM payment_provider_accounts"
+        )["total"]
+        self.assertEqual(count, 1)
+
+
+    def test_duplicate_registration_is_audited(self):
+        self.login(self.manager_id)
+        self.create_validated_test_account()
+
+        with patch(
+            "src.routes.payment_provider_accounts.get_current_user",
+            return_value={
+                "id": 987654,
+                "email": "director@example.com",
+            },
+        ):
+            response = self.client.post(
+                "/administracao/mercado-pago/validar",
+                data=self.valid_form(self.csrf()),
+            )
+
+        self.assertEqual(response.status_code, 303)
+
+        audit = self.query_one(
+            """SELECT success FROM payment_provider_audit
+               WHERE action='change_attempt'
+                 AND CAST(details_json AS TEXT)
+                     LIKE '%"registration_rejected"%'
+               ORDER BY id DESC LIMIT 1"""
+        )
+
+        self.assertIsNotNone(audit)
+        self.assertFalse(audit["success"])
+
+    def test_nonexistent_account_exclusion_is_audited(self):
+        self.login(self.manager_id)
+
+        response = self.client.post(
+            "/administracao/mercado-pago/999999/excluir",
+            data={
+                "csrf_token": self.csrf(),
+                "current_password": "senha-segura",
+            },
+        )
+
+        self.assertEqual(response.status_code, 303)
+
+        audit = self.query_one(
+            """SELECT success,account_id
+               FROM payment_provider_audit
+               WHERE action='change_attempt'
+                 AND CAST(details_json AS TEXT)
+                     LIKE '%"disable_account"%'
+               ORDER BY id DESC LIMIT 1"""
+        )
+
+        self.assertIsNotNone(audit)
+        self.assertFalse(audit["success"])
+        self.assertIsNone(audit["account_id"])
+
+    def test_rejected_registrations_are_rate_limited(self):
+        self.login(self.manager_id)
+        self.create_validated_test_account()
+
+        with patch(
+            "src.routes.payment_provider_accounts.get_current_user",
+            return_value={
+                "id": 987654,
+                "email": "director@example.com",
+            },
+        ) as provider:
+            responses = []
+
+            for _ in range(6):
+                response = self.client.post(
+                    "/administracao/mercado-pago/validar",
+                    data=self.valid_form(self.csrf()),
+                )
+
+                responses.append(response.status_code)
+
+                if response.status_code == 429:
+                    break
+
+        self.assertIn(429, responses)
+        self.assertLess(provider.call_count, len(responses))
+
+
 if __name__ == "__main__":
     unittest.main()

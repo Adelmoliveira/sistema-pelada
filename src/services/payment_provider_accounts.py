@@ -170,6 +170,8 @@ class PaymentProviderAccountService:
             "transfer_permission",
             "activate_blocked",
             "unauthorized_access",
+            "disable_account",
+            "registration_rejected",
         }
         if operation not in allowed:
             raise ValueError("Operação administrativa desconhecida.")
@@ -270,6 +272,7 @@ class PaymentProviderAccountService:
         """Record receiver identity validation without storing secret data."""
         self._require_enabled()
         with self._transaction():
+            self._lock_provider()
             account = self._locked_account(account_id)
             if _row_value(account, "status") in {"active", "historical", "disabled"}:
                 raise PaymentProviderAccountStateError(
@@ -280,6 +283,27 @@ class PaymentProviderAccountService:
                     raise PaymentProviderAccountStateError(
                         "A identidade do recebedor é obrigatória."
                     )
+                provider_user_id = str(provider_user_id).strip()
+
+                duplicate = self.db.execute(
+                    """SELECT id FROM payment_provider_accounts
+                       WHERE provider=?
+                         AND provider_user_id=?
+                         AND id<>?
+                         AND status IN (
+                             'validated','active','historical'
+                         )
+                       LIMIT 1""",
+                    (PROVIDER, provider_user_id, account_id),
+                ).fetchone()
+
+                if duplicate is not None:
+                    raise PaymentProviderAccountStateError(
+                        "Esta conta Mercado Pago ja esta cadastrada. "
+                        "Utilize o cadastro existente ou exclua "
+                        "o cadastro anterior, quando permitido."
+                    )
+
                 self.db.execute(
                     """UPDATE payment_provider_accounts
                        SET provider_user_id=?,provider_email_masked=?,
@@ -341,6 +365,90 @@ class PaymentProviderAccountService:
             request_id=request_id,
             source_ip=source_ip,
         )
+
+    def disable_account(
+        self, account_id, *, actor_user_id,
+        request_id="", source_ip=""
+    ):
+        """Logically delete an unused receiver account."""
+        self._require_enabled()
+
+        with self._transaction():
+            self._lock_provider()
+            account = self._locked_account(account_id)
+            status = _row_value(account, "status")
+
+            allowed_statuses = {
+                "validating",
+                "validated",
+                "validation_failed",
+            }
+
+            if status not in allowed_statuses:
+                raise PaymentProviderAccountStateError(
+                    "O estado atual da conta nao permite exclusao."
+                )
+
+            if _row_value(account, "activated_at") is not None:
+                raise PaymentProviderAccountStateError(
+                    "Uma conta anteriormente ativa nao pode ser excluida."
+                )
+
+            financial_tables = (
+                "sales",
+                "bar_credit_topups",
+                "bar_installment_payment_attempts",
+                "sports_installment_payment_attempts",
+            )
+
+            for table in financial_tables:
+                if (
+                    not self.db.is_postgres
+                    and table == "bar_installment_payment_attempts"
+                ):
+                    exists = self.db.execute(
+                        "SELECT 1 FROM sqlite_master "
+                        "WHERE type='table' AND name=?",
+                        (table,),
+                    ).fetchone()
+
+                    if exists is None:
+                        continue
+
+                linked = self.db.execute(
+                    f"SELECT 1 FROM {table} "
+                    "WHERE provider_account_id=? LIMIT 1",
+                    (account_id,),
+                ).fetchone()
+
+                if linked is not None:
+                    raise PaymentProviderAccountStateError(
+                        "A conta possui vinculos financeiros "
+                        "e nao pode ser excluida."
+                    )
+
+            self.db.execute(
+                """UPDATE payment_provider_accounts
+                   SET status='disabled',
+                       deactivated_at=CURRENT_TIMESTAMP,
+                       deactivated_by=?,
+                       updated_at=CURRENT_TIMESTAMP
+                   WHERE id=? AND provider=?""",
+                (actor_user_id, account_id, PROVIDER),
+            )
+
+            self._audit(
+                account_id,
+                "deactivate",
+                True,
+                actor_user_id,
+                request_id=request_id,
+                source_ip=source_ip,
+                details={
+                    "operation": "soft_delete",
+                    "previous_status": status,
+                },
+            )
 
     def activate_account(
         self, account_id, *, actor_user_id, request_id="", source_ip=""

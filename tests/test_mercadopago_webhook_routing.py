@@ -17,7 +17,7 @@ class MercadoPagoWebhookRoutingTest(unittest.TestCase):
         self.db = DbWrapper(self.conn, is_postgres=False)
         self.conn.executescript("""
             CREATE TABLE payment_provider_accounts(
-                id INTEGER PRIMARY KEY, provider TEXT, provider_user_id TEXT);
+                id INTEGER PRIMARY KEY, provider TEXT, provider_user_id TEXT, status TEXT);
             CREATE TABLE sales(
                 id INTEGER PRIMARY KEY, mercadopago_order_id TEXT,
                 mercadopago_payment_id TEXT, external_reference TEXT,
@@ -34,8 +34,8 @@ class MercadoPagoWebhookRoutingTest(unittest.TestCase):
                 id INTEGER PRIMARY KEY, mercado_pago_order_id TEXT,
                 mercado_pago_payment_id TEXT, external_reference TEXT,
                 provider_account_id INTEGER);
-            INSERT INTO payment_provider_accounts VALUES(1,'mercadopago','seller-old');
-            INSERT INTO payment_provider_accounts VALUES(2,'mercadopago','seller-new');
+            INSERT INTO payment_provider_accounts VALUES(1,'mercadopago','seller-old','historical');
+            INSERT INTO payment_provider_accounts VALUES(2,'mercadopago','seller-new','active');
         """)
 
     def tearDown(self):
@@ -69,6 +69,76 @@ class MercadoPagoWebhookRoutingTest(unittest.TestCase):
             ),
             1,
         )
+
+    def test_disabled_duplicate_is_ignored(self):
+        self.conn.execute(
+            "INSERT INTO payment_provider_accounts "
+            "VALUES(3,'mercadopago','seller-new','disabled')"
+        )
+        candidate = select_candidate(
+            self.db,
+            {"user_id": "seller-new"},
+            "UNKNOWN",
+        )
+        self.assertEqual(candidate, 2)
+
+    def test_only_disabled_account_is_not_routed(self):
+        self.conn.execute(
+            "INSERT INTO payment_provider_accounts "
+            "VALUES(3,'mercadopago','seller-disabled','disabled')"
+        )
+        with self.assertRaises(WebhookCandidateNotFound):
+            select_candidate(
+                self.db,
+                {"user_id": "seller-disabled"},
+                "UNKNOWN",
+            )
+
+    def test_disabled_account_preserves_existing_association(self):
+        self.conn.execute(
+            "INSERT INTO payment_provider_accounts "
+            "VALUES(3,'mercadopago','seller-new','disabled')"
+        )
+        self.conn.execute(
+            "INSERT INTO sales VALUES"
+            "(1,'ORDER-DISABLED',NULL,'sale-disabled',3)"
+        )
+        candidate = select_candidate(
+            self.db,
+            {"user_id": "seller-new"},
+            "ORDER-DISABLED",
+        )
+        self.assertEqual(candidate, 3)
+
+    def test_enabled_duplicate_remains_ambiguous(self):
+        self.conn.execute(
+            "INSERT INTO payment_provider_accounts "
+            "VALUES(3,'mercadopago','seller-new','validated')"
+        )
+        with self.assertRaises(WebhookCandidateAmbiguous):
+            select_candidate(
+                self.db,
+                {"user_id": "seller-new"},
+                "UNKNOWN",
+            )
+
+    def test_unvalidated_account_is_not_routed(self):
+        for account_id, status in (
+            (3, "validating"),
+            (4, "validation_failed"),
+        ):
+            seller = f"seller-{account_id}"
+            self.conn.execute(
+                "INSERT INTO payment_provider_accounts "
+                "VALUES(?,?,?,?)",
+                (account_id, "mercadopago", seller, status),
+            )
+            with self.assertRaises(WebhookCandidateNotFound):
+                select_candidate(
+                    self.db,
+                    {"user_id": seller},
+                    "UNKNOWN",
+                )
 
     def test_authenticated_order_rejects_cross_entity_collision(self):
         self.conn.execute("INSERT INTO sales VALUES(1,'SAME',NULL,'same-sale',1)")

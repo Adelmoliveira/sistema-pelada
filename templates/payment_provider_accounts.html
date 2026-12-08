@@ -37,7 +37,59 @@
     <div class="col-12 col-xl-5"><section class="card shadow-sm h-100"><div class="card-header"><strong>Orientação ao novo diretor</strong></div><div class="card-body"><ol class="mp-steps"><li>Acesse a área de desenvolvedores da conta Mercado Pago da nova diretoria.</li><li>Abra a aplicação usada pelo GPCTA e copie somente as credenciais de <strong>produção</strong>.</li><li>Cadastre uma notificação para eventos de pagamentos/orders usando exatamente:<code>{{webhook_url}}</code></li><li>Use exclusivamente o domínio oficial <strong>gpcta.com.br</strong>. Não cadastre URLs de Vercel, Supabase, IPs ou domínios alternativos.</li><li>Copie o segredo de assinatura do webhook e preencha o formulário ao lado.</li></ol><div class="alert alert-warning small mb-0">Não envie credenciais por e-mail, mensagem ou captura de tela. Digite-as somente nesta página autenticada.</div></div></section></div>
   </div>
 
-  <section class="card shadow-sm mb-4"><div class="card-header"><strong>Contas cadastradas</strong></div><div class="card-body p-0"><div class="table-responsive"><table class="table align-middle mb-0"><thead><tr><th>Conta</th><th>Identidade recebedora</th><th>Estado</th><th>Identidade</th><th>Webhook</th><th>Teste</th><th>Criada por</th></tr></thead><tbody>{% for account in accounts %}<tr><td><strong>{{account['display_name']}}</strong><small class="d-block text-muted">{{account['created_at']|brdate}}</small></td><td>{{account['provider_email_masked'] or ('ID ' ~ account['provider_user_id'] if account['provider_user_id'] else 'Não validada')}}</td><td><span class="badge {{'text-bg-success' if account['status']=='active' else ('text-bg-primary' if account['status']=='validated' else ('text-bg-secondary' if account['status']=='historical' else 'text-bg-warning'))}}">{{account['status']}}</span></td><td>{{'Validada' if account['identity_verified_at'] else 'Pendente'}}</td><td>{{'Verificado' if account['webhook_verified_at'] else 'Pendente'}}</td><td>{{'Concluído' if account['operational_tested_at'] else 'Pendente'}}</td><td>{{account['created_by_name']}}</td></tr>{% else %}<tr><td colspan="7" class="text-center text-muted py-4">Nenhuma conta gerenciada cadastrada.</td></tr>{% endfor %}</tbody></table></div></div></section>
+  <section class="card shadow-sm mb-4"><div class="card-header"><div class="d-flex flex-wrap justify-content-between align-items-center gap-2">
+    <strong>Contas cadastradas</strong>
+    {% if show_disabled %}
+    <a class="btn btn-sm btn-outline-secondary"
+       href="{{url_for('payment_provider_accounts.dashboard')}}">
+       Ocultar contas exclu&iacute;das
+    </a>
+    {% else %}
+    <a class="btn btn-sm btn-outline-secondary"
+       href="{{url_for('payment_provider_accounts.dashboard', excluidas=1)}}">
+       Exibir exclu&iacute;das ({{disabled_count}})
+    </a>
+    {% endif %}
+    </div></div><div class="card-body p-0"><div class="table-responsive"><table class="table align-middle mb-0"><thead><tr><th>Conta</th><th>Identidade recebedora</th><th>Estado</th><th>Identidade</th><th>Webhook</th><th>Teste</th><th>Criada por</th><th>A&ccedil;&otilde;es</th></tr></thead><tbody>{% for account in accounts %}<tr><td><strong>{{account['display_name']}}</strong><small class="d-block text-muted">{{account['created_at']|brdate}}</small></td><td>{{account['provider_email_masked'] or ('ID ' ~ account['provider_user_id'] if account['provider_user_id'] else 'Não validada')}}</td><td><span class="badge {{'text-bg-success' if account['status']=='active' else ('text-bg-primary' if account['status']=='validated' else ('text-bg-secondary' if account['status']=='historical' else 'text-bg-warning'))}}">{{'Excluida' if account['status']=='disabled' else account['status']}}</span></td><td>{{'Validada' if account['identity_verified_at'] else 'Pendente'}}</td><td>{{'Verificado' if account['webhook_verified_at'] else 'Pendente'}}</td><td>{{'Concluído' if account['operational_tested_at'] else 'Pendente'}}</td><td>{{account['created_by_name']}}</td>
+    <td>
+    {% if account['status'] in ['validating','validated','validation_failed']
+          and not account['activated_at'] %}
+      <details>
+        <summary class="btn btn-sm btn-outline-danger">
+          Excluir
+        </summary>
+        <form method="post"
+              action="{{url_for('payment_provider_accounts.disable_account', account_id=account['id'])}}"
+              class="mt-2"
+              style="min-width:220px">
+          <input type="hidden" name="csrf_token"
+                 value="{{csrf_token()}}">
+          <p class="small text-danger mb-2">
+            Excluir {{account['display_name']}}?
+            O hist&oacute;rico ser&aacute; preservado.
+          </p>
+          <label class="form-label small"
+                 for="delete-password-{{account['id']}}">
+            Confirme sua senha
+          </label>
+          <input class="form-control form-control-sm mb-2"
+                 id="delete-password-{{account['id']}}"
+                 name="current_password"
+                 type="password"
+                 autocomplete="current-password"
+                 required>
+          <button class="btn btn-sm btn-danger w-100"
+                  type="submit">
+            Confirmar exclus&atilde;o
+          </button>
+        </form>
+      </details>
+    {% elif account['status']=='disabled' %}
+      <span class="text-muted small">Exclu&iacute;da</span>
+    {% else %}
+      <span class="text-muted small">Protegida</span>
+    {% endif %}
+    </td></tr>{% else %}<tr><td colspan="8" class="text-center text-muted py-4">Nenhuma conta gerenciada cadastrada.</td></tr>{% endfor %}</tbody></table></div></div></section>
 
   <div class="row g-3">
     <div class="col-12 col-xl-7"><section class="card shadow-sm h-100"><div class="card-header"><strong>Histórico administrativo</strong></div><div class="card-body"><div class="mp-audit-list">{% for event in audit %}<div><span class="badge {{'text-bg-success' if event['success'] else 'text-bg-danger'}}">{{'Sucesso' if event['success'] else 'Rejeitada'}}</span><strong>{{event['action']}}</strong><small>{{event['actor_name']}} · {{event['created_at']|brdate}}</small></div>{% else %}<p class="text-muted mb-0">Nenhuma ação registrada.</p>{% endfor %}</div></div></section></div>
