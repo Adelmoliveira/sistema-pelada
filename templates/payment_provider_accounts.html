@@ -6,8 +6,7 @@
 </style>
 <div class="mp-admin" data-responsive-admin="true">
   <div class="d-flex flex-column flex-lg-row justify-content-between align-items-lg-start gap-3 mb-4">
-    <div><h1 class="h3 mb-1">Conta recebedora Mercado Pago</h1><p class="text-muted mb-0">Cadastro seguro e validação da próxima conta da diretoria.</p></div>
-    <span class="badge rounded-pill text-bg-warning align-self-start">Ativação bloqueada nesta etapa</span>
+    <div><h1 class="h3 mb-1">Conta recebedora Mercado Pago</h1><p class="text-muted mb-0">Gerenciamento das contas recebedoras da diretoria.</p></div>
   </div>
 
   <div class="alert alert-info" role="status"><strong>Histórico preservado.</strong> Pagamentos concluídos permanecem vinculados à conta que os recebeu e não serão migrados.</div>
@@ -20,7 +19,7 @@
       <span class="badge text-bg-secondary mb-2">Integração legada</span><p class="mb-0">Nenhuma conta gerenciada está ativa. Os fluxos atuais continuam usando exclusivamente a configuração legada do ambiente.</p>
       {% endif %}
     </div></section></div>
-    <div class="col-12 col-xl-5"><section class="card shadow-sm h-100"><div class="card-header"><strong>Critérios para ativação futura</strong></div><div class="card-body"><ul class="mp-checklist mb-3"><li>Identidade recebedora validada</li><li>Webhook configurado e verificado com evidência real</li><li>Teste operacional controlado concluído</li><li>Fluxos financeiros integrados e homologados</li></ul><div><button class="btn btn-secondary w-100" type="button" disabled aria-disabled="true" title="Indisponível até concluir integração e homologação">Ativar conta recebedora</button><details class="mp-help"><summary aria-label="Ajuda sobre ativação da conta recebedora" title="Ajuda">?</summary><div class="mp-help-body">A ativação muda a conta usada por novas cobranças. Ela permanece bloqueada até a validação do webhook, o teste operacional e a homologação dos fluxos financeiros; uma requisição direta também é rejeitada pelo servidor.</div></details></div><small class="text-muted d-block mt-2">O servidor também rejeita qualquer tentativa direta de ativação.</small></div></section></div>
+    <div class="col-12 col-xl-5"><section class="card shadow-sm h-100"><div class="card-header"><strong>Requisitos para ativação</strong></div><div class="card-body"><ul class="mp-checklist mb-3"><li>Identidade recebedora validada</li><li>Webhook configurado e verificado com evidência real</li><li>Teste operacional controlado concluído</li><li>Fluxos financeiros integrados e homologados</li></ul><p class="text-muted small mb-0">A ativação deve ser realizada diretamente na conta desejada, após a conclusão das verificações obrigatórias.</p></div></section></div>
   </div>
 
   <div class="row g-3 mb-4">

@@ -114,8 +114,10 @@ class PaymentProviderAccountAdminTests(unittest.TestCase):
         self.assertNotIn("vercel.app", html.lower())
         self.assertNotIn("supabase.co", html.lower())
         self.assertIn("Pagamentos concluídos permanecem", html)
-        self.assertIn("Ativar conta recebedora", html)
-        self.assertIn("disabled", html)
+        self.assertNotIn("Ativar conta recebedora", html)
+        self.assertNotIn("Ativa\u00e7\u00e3o bloqueada nesta etapa", html)
+        self.assertIn("Requisitos para ativa\u00e7\u00e3o", html)
+        self.assertNotIn('name="operation" value="activate"', html)
         admin_template = Path("templates/payment_provider_accounts.html").read_text(
             encoding="utf-8"
         )
@@ -124,13 +126,13 @@ class PaymentProviderAccountAdminTests(unittest.TestCase):
         self.assertNotIn("indexedDB", admin_template)
         self.assertNotIn('name="access_token" value=', html)
         self.assertNotIn('name="webhook_secret" value=', html)
-        self.assertEqual(html.count('class="mp-help"'), 7)
+        self.assertEqual(html.count('class="mp-help"'), 6)
         self.assertIn('https://www.mercadopago.com.br/developers/panel/app', html)
         self.assertIn('id="copy-webhook-url"', html)
         self.assertIn('Order (Mercado Pago)', html)
         self.assertIn('id="display-name" name="display_name" maxlength="120" required placeholder="Ex.: Diretoria 2027" autocomplete="off"', html)
         self.assertIn('id="current-password" name="current_password" type="password" required autocomplete="current-password"', html)
-        self.assertIn('aria-label="Ajuda sobre ativação da conta recebedora"', html)
+        self.assertNotIn('aria-label="Ajuda sobre ativação da conta recebedora"', html)
         self.assertIn('aria-label="Ajuda sobre transferência de autorização"', html)
 
     def test_manager_without_specific_permission_and_non_manager_are_forbidden(self):
