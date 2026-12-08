@@ -205,7 +205,7 @@ class PaymentProviderWebhookVerificationService:
                 ).fetchone()
                 if (previous_terminal_id is None or latest is None
                     or latest["id"] != previous_terminal_id
-                    or latest["status"] != "verified"
+                    or latest["status"] not in ("verified", "expired", "canceled")
                     or account["operational_tested_at"]):
                     raise PaymentProviderAccountStateError("Webhook ja verificado.")
             elif previous_terminal_id is not None:
@@ -314,7 +314,7 @@ class PaymentProviderWebhookVerificationService:
                 """SELECT * FROM payment_provider_webhook_verifications
                    WHERE account_id=? ORDER BY id DESC LIMIT 1""", (account_id,)
             ).fetchone()
-            if not row or row["status"] != "verified" or not row["provider_order_id"]:
+            if not row or row["status"] not in ("verified", "expired", "canceled") or not row["provider_order_id"]:
                 raise PaymentProviderAccountStateError("Aguarde ou recupere a verificacao pendente.")
             credential = self._current_credential(account_id)
             resolved = self.accounts._managed_credentials(account)

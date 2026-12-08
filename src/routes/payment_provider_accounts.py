@@ -597,7 +597,8 @@ def manage_webhook_verification(account_id):
             abort(404)
 
         if (
-            account["status"] != "validated"
+            (account["status"] != "validated"
+             and not (operation == "static_pix" and account["status"] == "active"))
             or not account["identity_verified_at"]
         ):
             raise PaymentProviderAccountStateError(
@@ -618,7 +619,7 @@ def manage_webhook_verification(account_id):
                 service._lock_provider()
                 verification._require_authorized_actor(actor_id)
                 target = service._locked_account(account_id)
-                if target["status"] != "validated":
+                if target["status"] not in ("validated", "active"):
                     raise PaymentProviderAccountStateError("Conta indisponivel.")
                 db.execute("""INSERT INTO payment_provider_static_pix
                     (account_id,pix_key,merchant_name,merchant_city,updated_by) VALUES(?,?,?,?,?)

@@ -247,7 +247,7 @@
       {% endif %}
     {% endif %}
 
-    {% if g.mp_verification_schema_available and account['status']=='validated' and account['webhook_verified_at'] %}
+    {% if g.mp_verification_schema_available and account['status'] in ['validated','active'] and account['webhook_verified_at'] %}
       <details class="mb-2"><summary class="btn btn-sm btn-outline-primary">Cadastrar Pix estático</summary>
       <form method="post" action="{{url_for('payment_provider_accounts.manage_webhook_verification', account_id=account['id'])}}">
         <input type="hidden" name="csrf_token" value="{{csrf_token()}}"><input type="hidden" name="operation" value="static_pix">
@@ -258,7 +258,7 @@
         <label>Senha atual<input type="password" name="current_password" class="form-control" required></label>
         <button class="btn btn-primary" type="submit">Salvar Pix estático</button>
       </form></details>
-      {% if not account['operational_tested_at'] and v and v['status']=='verified' %}
+      {% if account['status']=='validated' and not account['operational_tested_at'] and v and v['status'] in ['verified','expired','canceled'] %}
       <details class="mb-2"><summary class="btn btn-sm btn-primary">Realizar teste Pix</summary>
         <form method="post" action="{{url_for('payment_provider_accounts.manage_webhook_verification', account_id=account['id'])}}">
           <input type="hidden" name="csrf_token" value="{{csrf_token()}}"><input type="hidden" name="operation" value="pix">
@@ -266,7 +266,7 @@
           <label>Senha atual<input type="password" name="current_password" class="form-control" required></label>
           <button class="btn btn-primary" type="submit">Consultar Pix de R$ 1,00</button>
         </form></details>
-      {% elif account['operational_tested_at'] and config.get('MERCADOPAGO_ACTIVATION_ENABLED', false) %}
+      {% elif account['status']=='validated' and account['operational_tested_at'] and config.get('MERCADOPAGO_ACTIVATION_ENABLED', false) %}
       <form method="post" action="{{url_for('payment_provider_accounts.manage_webhook_verification', account_id=account['id'])}}">
         <input type="hidden" name="csrf_token" value="{{csrf_token()}}"><input type="hidden" name="operation" value="activate">
         <label>Senha atual<input type="password" name="current_password" required></label>
