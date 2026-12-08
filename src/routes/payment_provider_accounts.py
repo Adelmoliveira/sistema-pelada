@@ -541,9 +541,9 @@ def manage_webhook_verification(account_id):
                    WHERE actor_user_id=?
                      AND action='change_attempt'
                      AND CAST(details_json AS TEXT)
-                         LIKE '%webhook_admin_%'
+                         LIKE ?
                    ORDER BY id DESC LIMIT ?""",
-                (actor_id, MAX_VALIDATION_ATTEMPTS),
+                (actor_id, "%webhook_admin_%", MAX_VALIDATION_ATTEMPTS),
             ).fetchall()
 
             threshold = (
