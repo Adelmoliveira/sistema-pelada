@@ -508,7 +508,7 @@ def manage_webhook_verification(account_id):
     actor_id = g.user["id"]
     operation = request.form.get("operation", "")
 
-    if operation not in ("start", "recover", "close"):
+    if operation not in ("start", "recover", "close", "pix", "activate", "static_pix"):
         abort(400)
 
     if not verification.schema_available():
@@ -604,7 +604,56 @@ def manage_webhook_verification(account_id):
                 "Conta indisponivel para verificacao."
             )
 
-        if operation == "start":
+        if operation == "static_pix":
+            from src.services.static_pix_policy import validate_static_pix
+            try:
+                key, name, city = validate_static_pix(request.form.get("pix_key"),
+                    request.form.get("merchant_name"), request.form.get("merchant_city"))
+            except ValueError:
+                flash("Dados Pix invalidos.", "danger")
+                return back()
+            if request.form.get("confirm_owner") != "yes":
+                abort(400)
+            with service._transaction():
+                service._lock_provider()
+                verification._require_authorized_actor(actor_id)
+                target = service._locked_account(account_id)
+                if target["status"] != "validated":
+                    raise PaymentProviderAccountStateError("Conta indisponivel.")
+                db.execute("""INSERT INTO payment_provider_static_pix
+                    (account_id,pix_key,merchant_name,merchant_city,updated_by) VALUES(?,?,?,?,?)
+                    ON CONFLICT(account_id) DO UPDATE SET pix_key=excluded.pix_key,
+                    merchant_name=excluded.merchant_name,merchant_city=excluded.merchant_city,
+                    updated_by=excluded.updated_by,updated_at=CURRENT_TIMESTAMP""",
+                    (account_id,key,name,city,actor_id))
+                service._audit(account_id,"change_attempt",True,actor_id,
+                    request_id=_request_id(),source_ip=_source_ip(),details={"operation":"static_pix_saved"})
+            db.commit()
+            flash("Pix estatico cadastrado. Confira o titular no banco antes de ativar.","success")
+        elif operation == "pix":
+            db.commit()
+            result = verification.operational_pix(account_id, actor_user_id=actor_id,
+                payer_email=request.form.get("payer_email", ""), request_id=_request_id(), source_ip=_source_ip())
+            db.commit()
+            if result.get("approved"):
+                flash("Teste operacional aprovado.", "success")
+            elif result.get("waiting"):
+                flash("Nova Order criada. Aguarde o webhook e consulte novamente.", "info")
+            else:
+                return render_template("payment_provider_operational_pix.html", result=result, account_id=account_id)
+        elif operation == "activate":
+            if not current_app.config.get("MERCADOPAGO_ACTIVATION_ENABLED", False):
+                abort(409)
+            if request.form.get("confirm_activation") != "yes":
+                abort(400)
+            with service._transaction():
+                service._lock_provider()
+                verification._require_authorized_actor(actor_id)
+                service.assert_no_pending_webhook_verification(account_id=account_id)
+                service.activate_account(account_id, actor_user_id=actor_id,
+                    request_id=_request_id(), source_ip=_source_ip())
+            flash("Conta recebedora ativada.", "success")
+        elif operation == "start":
             if account["webhook_verified_at"]:
                 raise PaymentProviderAccountStateError(
                     "Webhook ja verificado."

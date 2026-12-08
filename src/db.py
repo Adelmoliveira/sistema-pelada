@@ -41,6 +41,11 @@ CREATE TABLE IF NOT EXISTS user_permission_audit (
 );
 CREATE INDEX IF NOT EXISTS idx_user_permission_audit_permission
     ON user_permission_audit(permission,created_at);
+CREATE TABLE IF NOT EXISTS payment_provider_static_pix (
+ account_id INTEGER PRIMARY KEY REFERENCES payment_provider_accounts(id) ON DELETE RESTRICT,
+ pix_key TEXT NOT NULL, merchant_name TEXT NOT NULL, merchant_city TEXT NOT NULL,
+ updated_by INTEGER NOT NULL REFERENCES users(id), updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 CREATE TABLE IF NOT EXISTS payment_provider_accounts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     provider TEXT NOT NULL CHECK(provider IN ('mercadopago')),

@@ -172,6 +172,7 @@ class PaymentProviderWebhookVerificationService:
         actor_user_id,
         request_id="",
         source_ip="",
+        previous_terminal_id=None,
     ):
         """Create an isolated, short-lived verification session."""
 
@@ -198,6 +199,16 @@ class PaymentProviderWebhookVerificationService:
                 )
 
             if account["webhook_verified_at"] is not None:
+                latest = self.db.execute(
+                    """SELECT id,status FROM payment_provider_webhook_verifications
+                       WHERE account_id=? ORDER BY id DESC LIMIT 1""", (account_id,)
+                ).fetchone()
+                if (previous_terminal_id is None or latest is None
+                    or latest["id"] != previous_terminal_id
+                    or latest["status"] != "verified"
+                    or account["operational_tested_at"]):
+                    raise PaymentProviderAccountStateError("Webhook ja verificado.")
+            elif previous_terminal_id is not None:
                 raise PaymentProviderAccountStateError(
                     "Webhook ja verificado."
                 )
@@ -288,6 +299,68 @@ class PaymentProviderWebhookVerificationService:
 
             return dict(session)
 
+
+    def operational_pix(self, account_id, *, actor_user_id, payer_email="", request_id="", source_ip=""):
+        """Inspect the latest verified order; never replace an uncertain payment."""
+        from decimal import Decimal
+        self.accounts._require_enabled()
+        def load():
+            self._require_authorized_actor(actor_user_id)
+            account = self.accounts._locked_account(account_id)
+            if (account["status"] != "validated" or not account["identity_verified_at"]
+                or not account["webhook_verified_at"] or account["operational_tested_at"]):
+                raise PaymentProviderAccountStateError("Conta indisponivel para teste.")
+            row = self.db.execute(
+                """SELECT * FROM payment_provider_webhook_verifications
+                   WHERE account_id=? ORDER BY id DESC LIMIT 1""", (account_id,)
+            ).fetchone()
+            if not row or row["status"] != "verified" or not row["provider_order_id"]:
+                raise PaymentProviderAccountStateError("Aguarde ou recupere a verificacao pendente.")
+            credential = self._current_credential(account_id)
+            resolved = self.accounts._managed_credentials(account)
+            if credential["id"] != row["credential_id"] or credential["version"] != resolved.credential_version:
+                raise PaymentProviderAccountStateError("Credencial alterada.")
+            return dict(row), str(account["provider_user_id"]), resolved
+        with self.accounts._transaction():
+            self.accounts._lock_provider()
+            session, receiver_id, resolved = load()
+        if str(get_current_user(resolved.access_token).get("id") or "") != receiver_id:
+            raise PaymentProviderAccountStateError("Recebedor divergente.")
+        order = get_order(resolved.access_token, session["provider_order_id"])
+        self._validate_pix_order(order)
+        if (str(order.get("id")) != str(session["provider_order_id"])
+            or order.get("external_reference") != session["external_reference"]
+            or order.get("type") != "online" or order.get("currency_id") not in (None, "BRL")):
+            raise PaymentProviderAccountStateError("Order divergente.")
+        payment = order["transactions"]["payments"][0]
+        status = order.get("status")
+        paid = str(order.get("total_paid_amount", ""))
+        with self.accounts._transaction():
+            self.accounts._lock_provider()
+            current, current_receiver, current_resolved = load()
+            if (current != session or current_receiver != receiver_id
+                or current_resolved.credential_version != resolved.credential_version):
+                raise PaymentProviderAccountStateError("Tentativa alterada.")
+            self._assert_no_financial_links(order)
+            if (status == "processed" and payment.get("status") == "processed"
+                and order.get("status_detail") == "accredited"
+                and payment.get("status_detail") == "accredited"
+                and paid in ("1", "1.0", "1.00") and payment.get("id")):
+                self.accounts.record_operational_test(account_id, actor_user_id=actor_user_id,
+                    success=True, request_id=request_id, source_ip=source_ip)
+                return {"approved": True}
+        if status in ("expired", "canceled") and paid in ("0", "0.0", "0.00"):
+            email = str(payer_email or "").strip()
+            if not email or len(email)>254 or email.count("@")!=1 or any(c.isspace() for c in email):
+                raise PaymentProviderAccountStateError("Informe email valido para nova tentativa.")
+            replacement = self.start_verification(account_id, actor_user_id=actor_user_id,
+                request_id=request_id, source_ip=source_ip, previous_terminal_id=session["id"])
+            self.create_verification_order(replacement["id"], actor_user_id=actor_user_id, payer_email=email)
+            return {"waiting": True}
+        if status not in ("created", "action_required") or paid not in ("0", "0.0", "0.00"):
+            raise PaymentProviderAccountStateError("Situacao do pagamento inconclusiva.")
+        method = payment["payment_method"]
+        return {"code": str(method.get("qr_code") or ""), "order_id": session["provider_order_id"]}
 
     def _assert_no_financial_links(self, order):
         """Reject administrative orders linked to financial records."""

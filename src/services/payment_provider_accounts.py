@@ -175,6 +175,9 @@ class PaymentProviderAccountService:
             "webhook_admin_start",
             "webhook_admin_recover",
             "webhook_admin_close",
+            "webhook_admin_pix",
+            "webhook_admin_activate",
+            "webhook_admin_static_pix",
         }
         if operation not in allowed:
             raise ValueError("Operação administrativa desconhecida.")

@@ -2723,24 +2723,27 @@ def pix_qrcode():
         return jsonify(error="Selecione produtos para gerar um Pix com valor válido."), 400
     
     try:
+        from src.services.static_pix_policy import configured_static_pix
         with legacy_static_pix_disclosure_guard(get_db()) as blocked:
             if blocked:
-                return jsonify(
-                    error="O Pix manual legado foi desativado. Utilize as opções de pagamento do sistema."
-                ), 410
-            if not current_app.config.get("PIX_KEY"):
-                return jsonify(error="O Pix manual não está configurado."), 503
-            payload = pix_payload(
-                amount_cents,
-                current_app.config["PIX_KEY"],
-                current_app.config["PIX_MERCHANT_NAME"],
-                current_app.config["PIX_MERCHANT_CITY"]
-            )
+                if not current_app.config.get("MERCADOPAGO_ACCOUNT_MANAGEMENT_ENABLED", False):
+                    return jsonify(error="Pix manual legado desativado."), 410
+                details = configured_static_pix(get_db())
+                if not details:
+                    return jsonify(error="Pix manual indisponivel."), 410
+                key, name, city = (details[k] for k in ("pix_key","merchant_name","merchant_city"))
+            else:
+                key = current_app.config.get("PIX_KEY")
+                name = current_app.config["PIX_MERCHANT_NAME"]
+                city = current_app.config["PIX_MERCHANT_CITY"]
+            if not key:
+                return jsonify(error="Pix manual nao configurado."), 503
+            payload = pix_payload(amount_cents, key, name, city)
             encoded_image = generate_qrcode_base64(payload)
             return jsonify(
                 payload=payload,
                 image=f"data:image/png;base64,{encoded_image}",
-                key=current_app.config["PIX_KEY"],
+                key=key,
                 amount=money(amount_cents),
             )
     except StaticPixPolicyError:

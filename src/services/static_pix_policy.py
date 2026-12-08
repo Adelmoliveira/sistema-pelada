@@ -80,3 +80,26 @@ def legacy_static_pix_disclosure_guard(db):
         if not nested:
             db.rollback()
         raise
+
+
+
+def configured_static_pix(db):
+    """Never fall back to legacy details after a managed activation."""
+    return db.execute(
+        """SELECT p.pix_key,p.merchant_name,p.merchant_city
+           FROM payment_provider_static_pix p JOIN payment_provider_accounts a
+           ON a.id=p.account_id WHERE a.provider='mercadopago' AND a.status='active'"""
+    ).fetchone()
+
+
+def validate_static_pix(key, name, city):
+    import re
+    from src.services.pix import pix_text
+    key, name, city = (str(v or '').strip() for v in (key, name, city))
+    # EMV merchant account field is limited to 99 bytes (22 bytes overhead).
+    if not key.isascii() or len(key)>77 or not re.fullmatch(
+        r'(?:[0-9]{11}|[0-9]{14}|\+[1-9][0-9]{7,14}|[A-Za-z0-9.!#$%&\'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})', key):
+        raise ValueError('Formato de chave Pix invalido.')
+    if not pix_text(name,25) or not pix_text(city,15) or len(name)>100 or len(city)>100:
+        raise ValueError('Informe beneficiario e cidade validos.')
+    return key,name,city

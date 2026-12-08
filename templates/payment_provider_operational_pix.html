@@ -1,0 +1,9 @@
+{% extends 'base.html' %}
+{% block content %}
+<div class="container py-3"><h2>Teste operacional Pix — R$ 1,00</h2>
+<p>Order: {{result.order_id}}</p>
+{% if result.code %}<label>Pix Copia e Cola<textarea readonly class="form-control" rows="5">{{result.code}}</textarea></label>
+<p>Copie o código no aplicativo do banco e confirme o recebedor antes de pagar.</p>
+{% else %}<p>Código Pix indisponível. Não gere outra cobrança.</p>{% endif %}
+<a href="{{url_for('payment_provider_accounts.dashboard')}}">Voltar e consultar pagamento</a></div>
+{% endblock %}
