@@ -172,6 +172,9 @@ class PaymentProviderAccountService:
             "unauthorized_access",
             "disable_account",
             "registration_rejected",
+            "webhook_admin_start",
+            "webhook_admin_recover",
+            "webhook_admin_close",
         }
         if operation not in allowed:
             raise ValueError("Operação administrativa desconhecida.")
@@ -366,6 +369,62 @@ class PaymentProviderAccountService:
             source_ip=source_ip,
         )
 
+    def assert_no_pending_webhook_verification(
+        self, *, account_id=None, actor_user_id=None
+    ):
+        """Require provider lock before checking unresolved sessions."""
+
+        if account_id is None and actor_user_id is None:
+            raise ValueError("Informe o escopo da verificacao.")
+
+        if self.db.is_postgres:
+            schema = self.db.execute(
+                "SELECT to_regclass(?) AS relation",
+                ("public.payment_provider_webhook_verifications",),
+            ).fetchone()
+
+            available = bool(schema and schema["relation"])
+
+        else:
+            available = self.db.execute(
+                """SELECT 1 FROM sqlite_master
+                   WHERE type='table' AND name=?""",
+                ("payment_provider_webhook_verifications",),
+            ).fetchone() is not None
+
+        if not available:
+            return
+
+        clauses = [
+            "status='pending'",
+            """(
+                expires_at>CURRENT_TIMESTAMP
+                OR payer_email IS NOT NULL
+                OR provider_order_id IS NOT NULL
+            )""",
+        ]
+
+        params = []
+
+        if account_id is not None:
+            clauses.append("account_id=?")
+            params.append(account_id)
+
+        if actor_user_id is not None:
+            clauses.append("requested_by=?")
+            params.append(actor_user_id)
+
+        pending = self.db.execute(
+            "SELECT id FROM payment_provider_webhook_verifications "
+            "WHERE " + " AND ".join(clauses) + " LIMIT 1",
+            tuple(params),
+        ).fetchone()
+
+        if pending is not None:
+            raise PaymentProviderAccountStateError(
+                "Existe uma verificacao administrativa nao resolvida."
+            )
+
     def disable_account(
         self, account_id, *, actor_user_id,
         request_id="", source_ip=""
@@ -393,6 +452,10 @@ class PaymentProviderAccountService:
                 raise PaymentProviderAccountStateError(
                     "Uma conta anteriormente ativa nao pode ser excluida."
                 )
+
+            self.assert_no_pending_webhook_verification(
+                account_id=account_id,
+            )
 
             financial_tables = (
                 "sales",

@@ -58,6 +58,30 @@ def transfer_permission(db, *, permission, from_user_id, to_user_id):
     if int(from_user_id) == int(to_user_id):
         raise ValueError("Selecione outro gestor para receber a autorização.")
     with _transaction(db):
+        if permission == PAYMENT_PROVIDER_ACCOUNTS_ADMIN:
+            from src.services.payment_provider_accounts import (
+                PaymentProviderAccountService,
+                PaymentProviderAccountStateError,
+            )
+
+            provider_service = PaymentProviderAccountService(
+                db,
+                feature_enabled=True,
+                environ={},
+            )
+
+            provider_service._lock_provider()
+
+            try:
+                provider_service.assert_no_pending_webhook_verification(
+                    actor_user_id=from_user_id,
+                )
+            except PaymentProviderAccountStateError as exc:
+                raise PermissionError(
+                    "Conclua a verificacao pendente antes de "
+                    "transferir a autorizacao."
+                ) from exc
+
         suffix = " FOR UPDATE" if db.is_postgres else ""
         source = db.execute(
             "SELECT id FROM users WHERE id=? AND active=1 AND role='manager'" + suffix,

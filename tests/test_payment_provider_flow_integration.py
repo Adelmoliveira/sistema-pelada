@@ -1,6 +1,7 @@
 import os
 import tempfile
 import unittest
+import time
 import hashlib
 import hmac
 from pathlib import Path
@@ -19,6 +20,378 @@ from src.services.payment_provider_crypto import generate_key
 
 
 class PaymentProviderFinancialFlowTests(unittest.TestCase):
+
+    def test_early_admin_webhook_never_reconciles_financial_charge(self):
+        self.enable_management()
+
+        account_id = self.ready_account(
+            "Webhook administrativo antecipado",
+            "early-admin-token",
+        )
+
+        order = {
+            "id": "ORDER-EARLY-ADMIN",
+            "external_reference": "gpcta-verify-early-test",
+            "type": "online",
+            "status": "processed",
+            "status_detail": "accredited",
+            "total_paid_amount": "1.00",
+            "currency_id": "BRL",
+        }
+
+        with patch(
+            "src.routes.sales.get_order",
+            return_value=order,
+        ) as provider, patch(
+            "src.routes.sales.resolve_authenticated_charge"
+        ) as reconcile:
+
+            response = self.client.post(
+                "/webhooks/mercadopago?data.id=ORDER-EARLY-ADMIN&type=order",
+                headers=self.webhook_headers(
+                    "ORDER-EARLY-ADMIN",
+                    "webhook-Webhook administrativo antecipado",
+                ),
+                json={
+                    "type": "order",
+                    "user_id": f"provider-{account_id}",
+                    "data": {
+                        "id": "ORDER-EARLY-ADMIN",
+                        "type": "online",
+                    },
+                },
+            )
+
+            self.assertEqual(response.status_code, 503)
+
+            provider.assert_called_once_with(
+                "early-admin-token",
+                "ORDER-EARLY-ADMIN",
+            )
+
+            reconcile.assert_not_called()
+
+    def test_admin_webhook_retry_after_order_binding(self):
+        self.enable_management()
+
+        account_id = self.ready_account(
+            "Webhook administrativo retry",
+            "retry-admin-token",
+        )
+
+        order_id = "ORDER-ADMIN-RETRY"
+
+        with patch(
+            "src.routes.sales.PaymentProviderWebhookVerificationService.from_config"
+        ) as factory, patch(
+            "src.routes.sales.get_order",
+            return_value={
+                "id": order_id,
+                "external_reference": "gpcta-verify-retry-test",
+            },
+        ), patch(
+            "src.routes.sales.resolve_authenticated_charge"
+        ) as reconcile:
+
+            service = factory.return_value
+
+            service.is_administrative_order.side_effect = [
+                False,
+                True,
+            ]
+
+            request_data = {
+                "path": (
+                    "/webhooks/mercadopago"
+                    "?data.id=ORDER-ADMIN-RETRY&type=order"
+                ),
+                "headers": self.webhook_headers(
+                    order_id,
+                    "webhook-Webhook administrativo retry",
+                ),
+                "json": {
+                    "type": "order",
+                    "user_id": f"provider-{account_id}",
+                    "data": {
+                        "id": order_id,
+                        "type": "online",
+                    },
+                },
+            }
+
+            first = self.client.post(**request_data)
+
+            self.assertEqual(first.status_code, 503)
+
+            service.confirm_notification.assert_not_called()
+
+            second = self.client.post(**request_data)
+
+            self.assertEqual(second.status_code, 200)
+
+            service.confirm_notification.assert_called_once()
+
+            reconcile.assert_not_called()
+
+    def test_admin_webhook_valid_notification(self):
+        with patch(
+            "src.routes.sales.connect_db"
+        ) as connect, patch(
+            "src.routes.sales.PaymentProviderWebhookVerificationService.from_config"
+        ) as factory:
+
+            app.config[
+                "MERCADOPAGO_ACCOUNT_MANAGEMENT_ENABLED"
+            ] = True
+
+            service = factory.return_value
+            service.is_administrative_order.return_value = True
+
+            response = self.client.post(
+                "/webhooks/mercadopago?data.id=ORD-ADMIN",
+                json={
+                    "data": {
+                        "id": "ORD-ADMIN",
+                        "type": "online",
+                    }
+                },
+                headers={
+                    "X-Signature": "test-signature",
+                    "X-Request-Id": "test-request",
+                },
+            )
+
+            self.assertEqual(response.status_code, 200)
+
+            service.confirm_notification.assert_called_once()
+
+            arguments = (
+                service.confirm_notification.call_args.kwargs
+            )
+
+            self.assertEqual(
+                arguments["order_id"],
+                "ORD-ADMIN",
+            )
+
+            self.assertEqual(
+                arguments["x_request_id"],
+                "test-request",
+            )
+
+            connect.return_value.close.assert_called_once()
+
+    def test_admin_webhook_invalid_signature(self):
+        from src.services.payment_provider_webhook_verification import (
+            WebhookVerificationSignatureError,
+        )
+
+        app.config[
+            "MERCADOPAGO_ACCOUNT_MANAGEMENT_ENABLED"
+        ] = True
+
+        with patch(
+            "src.routes.sales.connect_db"
+        ), patch(
+            "src.routes.sales.PaymentProviderWebhookVerificationService.from_config"
+        ) as factory:
+
+            service = factory.return_value
+            service.is_administrative_order.return_value = True
+
+            service.confirm_notification.side_effect = (
+                WebhookVerificationSignatureError(
+                    "Invalid signature"
+                )
+            )
+
+            response = self.client.post(
+                "/webhooks/mercadopago?data.id=ORD-ADMIN",
+                json={
+                    "data": {
+                        "id": "ORD-ADMIN",
+                        "type": "online",
+                    }
+                },
+            )
+
+            self.assertEqual(response.status_code, 401)
+
+    def test_admin_webhook_missing_query_identifier(self):
+        app.config[
+            "MERCADOPAGO_ACCOUNT_MANAGEMENT_ENABLED"
+        ] = True
+
+        with patch(
+            "src.routes.sales.connect_db"
+        ), patch(
+            "src.routes.sales.PaymentProviderWebhookVerificationService.from_config"
+        ) as factory:
+
+            service = factory.return_value
+            service.is_administrative_order.return_value = True
+
+            response = self.client.post(
+                "/webhooks/mercadopago",
+                json={
+                    "data": {
+                        "id": "ORD-ADMIN",
+                        "type": "online",
+                    }
+                },
+            )
+
+            self.assertEqual(response.status_code, 401)
+
+            service.confirm_notification.assert_not_called()
+
+    def test_admin_webhook_duplicate_query_identifier(self):
+        app.config[
+            "MERCADOPAGO_ACCOUNT_MANAGEMENT_ENABLED"
+        ] = True
+
+        with patch(
+            "src.routes.sales.connect_db"
+        ), patch(
+            "src.routes.sales.PaymentProviderWebhookVerificationService.from_config"
+        ) as factory:
+
+            service = factory.return_value
+            service.is_administrative_order.return_value = True
+
+            response = self.client.post(
+                "/webhooks/mercadopago?data.id=ORD-ADMIN&data.id=OTHER",
+                json={
+                    "data": {
+                        "id": "ORD-ADMIN",
+                        "type": "online",
+                    }
+                },
+            )
+
+            self.assertEqual(response.status_code, 401)
+
+            service.confirm_notification.assert_not_called()
+
+    def test_admin_webhook_state_conflict(self):
+        from src.services.payment_provider_accounts import (
+            PaymentProviderAccountStateError,
+        )
+
+        app.config[
+            "MERCADOPAGO_ACCOUNT_MANAGEMENT_ENABLED"
+        ] = True
+
+        with patch(
+            "src.routes.sales.connect_db"
+        ), patch(
+            "src.routes.sales.PaymentProviderWebhookVerificationService.from_config"
+        ) as factory:
+
+            service = factory.return_value
+            service.is_administrative_order.return_value = True
+
+            service.confirm_notification.side_effect = (
+                PaymentProviderAccountStateError(
+                    "State conflict"
+                )
+            )
+
+            response = self.client.post(
+                "/webhooks/mercadopago?data.id=ORD-ADMIN",
+                json={
+                    "data": {
+                        "id": "ORD-ADMIN",
+                        "type": "online",
+                    }
+                },
+            )
+
+            self.assertEqual(response.status_code, 409)
+
+    def test_admin_webhook_temporary_api_failure(self):
+        app.config[
+            "MERCADOPAGO_ACCOUNT_MANAGEMENT_ENABLED"
+        ] = True
+
+        with patch(
+            "src.routes.sales.connect_db"
+        ), patch(
+            "src.routes.sales.PaymentProviderWebhookVerificationService.from_config"
+        ) as factory:
+
+            service = factory.return_value
+            service.is_administrative_order.return_value = True
+
+            service.confirm_notification.side_effect = (
+                MercadoPagoConnectionError(
+                    "Temporary failure"
+                )
+            )
+
+            response = self.client.post(
+                "/webhooks/mercadopago?data.id=ORD-ADMIN",
+                json={
+                    "data": {
+                        "id": "ORD-ADMIN",
+                        "type": "online",
+                    }
+                },
+            )
+
+            self.assertEqual(response.status_code, 503)
+
+    def test_admin_webhook_disabled_feature(self):
+        from src.routes.sales import (
+            _handle_administrative_webhook,
+        )
+
+        app.config[
+            "MERCADOPAGO_ACCOUNT_MANAGEMENT_ENABLED"
+        ] = False
+
+        with app.test_request_context():
+            with patch(
+                "src.routes.sales.connect_db"
+            ) as connect:
+
+                result = _handle_administrative_webhook(
+                    "ORD-LEGACY"
+                )
+
+                self.assertIsNone(result)
+                connect.assert_not_called()
+
+    def test_admin_webhook_unknown_order_preserves_routing(self):
+        from src.routes.sales import (
+            _handle_administrative_webhook,
+        )
+
+        app.config[
+            "MERCADOPAGO_ACCOUNT_MANAGEMENT_ENABLED"
+        ] = True
+
+        with app.test_request_context():
+            with patch(
+                "src.routes.sales.connect_db"
+            ) as connect, patch(
+                "src.routes.sales.PaymentProviderWebhookVerificationService.from_config"
+            ) as factory:
+
+                service = factory.return_value
+                service.is_administrative_order.return_value = False
+
+                result = _handle_administrative_webhook(
+                    "ORD-FINANCIAL"
+                )
+
+                self.assertIsNone(result)
+
+                service.confirm_notification.assert_not_called()
+
+                connect.return_value.close.assert_called_once()
+
+
     def test_sales_pwa_keeps_idempotency_key_only_in_page_memory(self):
         source = Path("templates/sale.html").read_text(encoding="utf-8")
         self.assertIn("let pixIdempotencyKey=null", source)

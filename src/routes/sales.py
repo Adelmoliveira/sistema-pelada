@@ -12,7 +12,7 @@ from decimal import Decimal, InvalidOperation
 from datetime import date, datetime, timedelta
 from flask import Blueprint, render_template, request, redirect, url_for, flash, g, jsonify, current_app, send_file
 from itsdangerous import BadData, URLSafeTimedSerializer
-from src.db import get_db
+from src.db import get_db, connect_db
 from src.routes.auth import roles_allowed
 from src.utils import alphabetical_key, money, datetime_iso, brdate, local_today
 from src.services.pix import pix_payload, generate_qrcode_base64
@@ -26,6 +26,10 @@ from src.services.mercadopago import (
 from src.services.payment_provider_accounts import (
     PaymentProviderAccountError,
     PaymentProviderAccountService,
+)
+from src.services.payment_provider_webhook_verification import (
+    PaymentProviderWebhookVerificationService,
+    WebhookVerificationSignatureError,
 )
 from src.services.mercadopago_webhook import (
     WebhookCandidateAmbiguous,
@@ -3054,6 +3058,90 @@ def mercadopago_order_status(sale_id):
             current_app.logger.warning(f"Falha ao consultar order {sale['mercadopago_order_id']}: {exc}")
     return jsonify(status=sale["payment_status"], paid=bool(sale["paid"]), sale_id=sale_id)
 
+def _handle_administrative_webhook(data_id):
+    """Process administrative orders on an isolated connection."""
+
+    if not current_app.config.get(
+        "MERCADOPAGO_ACCOUNT_MANAGEMENT_ENABLED",
+        False,
+    ):
+        return None
+
+    if not data_id:
+        return None
+
+    db = None
+
+    try:
+        db = connect_db(current_app)
+
+        # Finish the connection initialization transaction.
+        db.commit()
+
+        service = (
+            PaymentProviderWebhookVerificationService.from_config(
+                db,
+                current_app.config,
+            )
+        )
+
+        administrative = service.is_administrative_order(
+            str(data_id)
+        )
+
+        # PostgreSQL SELECT statements may open a transaction.
+        db.commit()
+
+        if not administrative:
+            return None
+
+        query_ids = request.args.getlist("data.id")
+
+        if len(query_ids) != 1:
+            return "", 401
+
+        if query_ids[0] != str(data_id):
+            return "", 401
+
+        service.confirm_notification(
+            order_id=str(data_id),
+            x_signature=request.headers.get(
+                "X-Signature", ""
+            ),
+            x_request_id=request.headers.get(
+                "X-Request-Id", ""
+            ),
+            source_ip=request.remote_addr or "",
+        )
+
+        return "", 200
+
+    except MercadoPagoConnectionError:
+        return "", 503
+
+    except MercadoPagoError:
+        return "", 503
+
+    except WebhookVerificationSignatureError:
+        return "", 401
+
+    except PaymentProviderAccountError:
+        return "", 409
+
+    except Exception:
+        current_app.logger.error(
+            "Falha no processamento administrativo do webhook."
+        )
+        return "", 503
+
+    finally:
+        if db is not None:
+            try:
+                db.rollback()
+            finally:
+                db.close()
+
+
 @bp.post("/webhooks/mercadopago")
 def mercadopago_webhook():
     payload = request.get_json(silent=True) or {}
@@ -3069,6 +3157,13 @@ def mercadopago_webhook():
         ):
             return "", 401
         return "", 200
+
+    administrative_response = (
+        _handle_administrative_webhook(data_id)
+    )
+
+    if administrative_response is not None:
+        return administrative_response
 
     db = get_db()
     resolver = _payment_provider_accounts(db)
@@ -3100,6 +3195,13 @@ def mercadopago_webhook():
 
     try:
         order = get_order(resolved.access_token, str(data_id or ""))
+
+        # Administrative orders must never enter financial reconciliation.
+        if str(order.get("external_reference") or "").startswith(
+            "gpcta-verify-"
+        ):
+            return "", 503
+
         charge = resolve_authenticated_charge(db, order, candidate_account_id)
         if order.get("currency_id") not in (None, "BRL"):
             raise ValueError("Moeda da cobrança divergente.")

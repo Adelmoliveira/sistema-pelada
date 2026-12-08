@@ -159,6 +159,46 @@ def _validation_attempts_exceeded(db, actor_user_id):
 def dashboard():
     _feature_required()
     db = get_db()
+    from src.services.payment_provider_webhook_verification import (
+        PaymentProviderWebhookVerificationService,
+    )
+
+    verification_service = (
+        PaymentProviderWebhookVerificationService.from_config(
+            db,
+            current_app.config,
+        )
+    )
+
+    g.mp_verification_schema_available = (
+        verification_service.schema_available()
+    )
+
+    g.mp_verifications = {}
+
+    if g.mp_verification_schema_available:
+        verification_rows = db.execute(
+            """SELECT id, account_id, requested_by,
+                      status, created_at, expires_at,
+                      verified_at, provider_order_id,
+                      CASE
+                          WHEN expires_at<=CURRENT_TIMESTAMP
+                          THEN 1 ELSE 0
+                      END AS is_expired,
+                      CASE
+                          WHEN payer_email IS NOT NULL
+                          THEN 1 ELSE 0
+                      END AS external_attempt
+               FROM payment_provider_webhook_verifications
+               ORDER BY id DESC"""
+        ).fetchall()
+
+        for verification in verification_rows:
+            account_id = verification["account_id"]
+
+            if account_id not in g.mp_verifications:
+                g.mp_verifications[account_id] = dict(verification)
+
     accounts = db.execute(
         """SELECT a.*,creator.name created_by_name,validator.name validated_by_name,
                   activator.name activated_by_name
@@ -443,6 +483,233 @@ def disable_account(account_id):
         url_for("payment_provider_accounts.dashboard"),
         code=303,
     )
+
+
+@bp.post("/<int:account_id>/verificar-webhook")
+@account_admin_required
+@no_store
+def manage_webhook_verification(account_id):
+    _feature_required()
+
+    from src.services.payment_provider_accounts import (
+        PaymentProviderAccountError,
+        PaymentProviderAccountStateError,
+    )
+    from src.services.payment_provider_webhook_verification import (
+        PaymentProviderWebhookVerificationService,
+    )
+
+    db = get_db()
+    service = _service()
+    verification = PaymentProviderWebhookVerificationService(
+        service
+    )
+
+    actor_id = g.user["id"]
+    operation = request.form.get("operation", "")
+
+    if operation not in ("start", "recover", "close"):
+        abort(400)
+
+    if not verification.schema_available():
+        return "Infraestrutura de verificacao indisponivel.", 503
+
+    def back():
+        return redirect(
+            url_for("payment_provider_accounts.dashboard"),
+            code=303,
+        )
+
+    def audit(success):
+        service.record_administrative_attempt(
+            actor_user_id=actor_id,
+            operation="webhook_admin_" + operation,
+            success=success,
+            request_id=_request_id(),
+            source_ip=_source_ip(),
+        )
+
+    try:
+        with service._transaction():
+            service._lock_provider()
+
+            verification._require_authorized_actor(actor_id)
+
+            attempts = db.execute(
+                """SELECT created_at
+                   FROM payment_provider_audit
+                   WHERE actor_user_id=?
+                     AND action='change_attempt'
+                     AND CAST(details_json AS TEXT)
+                         LIKE '%webhook_admin_%'
+                   ORDER BY id DESC LIMIT ?""",
+                (actor_id, MAX_VALIDATION_ATTEMPTS),
+            ).fetchall()
+
+            threshold = (
+                datetime.now(timezone.utc) - VALIDATION_WINDOW
+            )
+
+            recent = 0
+
+            for row in attempts:
+                value = row["created_at"]
+
+                parsed = (
+                    value if isinstance(value, datetime)
+                    else datetime.fromisoformat(str(value))
+                )
+
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+
+                if parsed >= threshold:
+                    recent += 1
+
+            if recent >= MAX_VALIDATION_ATTEMPTS:
+                abort(429)
+
+            if not _reauthenticate(
+                request.form.get("current_password")
+            ):
+                audit(False)
+                authorized = False
+            else:
+                authorized = True
+                audit(True)
+
+        db.commit()
+
+        if not authorized:
+            flash("Senha atual invalida.", "danger")
+            return back()
+
+        account = db.execute(
+            """SELECT id, status, identity_verified_at,
+                      webhook_verified_at
+               FROM payment_provider_accounts
+               WHERE id=? AND provider='mercadopago'""",
+            (account_id,),
+        ).fetchone()
+
+        if account is None:
+            db.rollback()
+            abort(404)
+
+        if (
+            account["status"] != "validated"
+            or not account["identity_verified_at"]
+        ):
+            raise PaymentProviderAccountStateError(
+                "Conta indisponivel para verificacao."
+            )
+
+        if operation == "start":
+            if account["webhook_verified_at"]:
+                raise PaymentProviderAccountStateError(
+                    "Webhook ja verificado."
+                )
+
+            payer_email = str(
+                request.form.get("payer_email", "")
+            ).strip()
+
+            if (
+                not payer_email
+                or len(payer_email) > 254
+                or payer_email.count("@") != 1
+                or any(c.isspace() for c in payer_email)
+            ):
+                raise PaymentProviderAccountStateError(
+                    "Email do pagador invalido."
+                )
+
+            db.commit()
+
+            session = verification.start_verification(
+                account_id,
+                actor_user_id=actor_id,
+                request_id=_request_id(),
+                source_ip=_source_ip(),
+            )
+
+            db.commit()
+
+            verification.create_verification_order(
+                session["id"],
+                actor_user_id=actor_id,
+                payer_email=payer_email,
+            )
+
+            flash(
+                "Order administrativa criada. "
+                "Aguarde a notificacao do Mercado Pago.",
+                "success",
+            )
+
+        else:
+            session_id = request.form.get(
+                "session_id",
+                type=int,
+            )
+
+            session = db.execute(
+                """SELECT id
+                   FROM payment_provider_webhook_verifications
+                   WHERE id=? AND account_id=?
+                     AND requested_by=? AND status='pending'""",
+                (session_id, account_id, actor_id),
+            ).fetchone()
+
+            if session is None:
+                raise PaymentProviderAccountStateError(
+                    "Sessao indisponivel para esta operacao."
+                )
+
+            db.commit()
+
+            if operation == "recover":
+                verification.recover_verification_order(
+                    session_id,
+                    actor_user_id=actor_id,
+                    order_id=request.form.get(
+                        "provider_order_id", ""
+                    ).strip(),
+                )
+
+                flash(
+                    "Order original recuperada.",
+                    "success",
+                )
+
+            elif operation == "close":
+                verification.close_expired_verification(
+                    session_id,
+                    actor_user_id=actor_id,
+                    request_id=_request_id(),
+                    source_ip=_source_ip(),
+                    cancel_pending=False,
+                )
+
+                flash(
+                    "Tentativa encerrada com confirmacao externa.",
+                    "success",
+                )
+
+        db.commit()
+
+    except (PaymentProviderAccountError, MercadoPagoError):
+        db.rollback()
+        audit(False)
+        db.commit()
+
+        flash(
+            "Operacao nao concluida. Consulte a situacao "
+            "da tentativa antes de realizar nova operacao.",
+            "warning",
+        )
+
+    return back()
 
 
 @bp.post("/<int:account_id>/ativar")

@@ -606,5 +606,378 @@ class PaymentProviderAccountAdminTests(unittest.TestCase):
         self.assertLess(provider.call_count, len(responses))
 
 
+    def webhook_form(self, **overrides):
+        data = {
+            "csrf_token": self.csrf(),
+            "operation": "start",
+            "current_password": "senha-segura",
+            "payer_email": "payer@example.com",
+        }
+        data.update(overrides)
+        return data
+
+    def webhook_post(self, account_id, data):
+        return self.client.post(
+            f"/administracao/mercado-pago/{account_id}/verificar-webhook",
+            data=data,
+        )
+
+    def webhook_session(self, account_id):
+        return self.query_one(
+            """SELECT *
+               FROM payment_provider_webhook_verifications
+               WHERE account_id=?
+               ORDER BY id DESC LIMIT 1""",
+            (account_id,),
+        )
+
+    def webhook_order_response(
+        self, token, reference, amount, key, email
+    ):
+        self.assertEqual(amount, 100)
+        self.assertEqual(reference, key)
+
+        return {
+            "id": "ORD-ADMIN-TEST",
+            "external_reference": reference,
+            "type": "online",
+            "currency_id": "BRL",
+            "total_amount": "1.00",
+            "status": "action_required",
+            "transactions": {
+                "payments": [{
+                    "id": "PAY-ADMIN-TEST",
+                    "amount": "1.00",
+                    "payment_method": {
+                        "id": "pix",
+                        "type": "bank_transfer",
+                    },
+                }],
+            },
+        }
+
+    def start_webhook_test(self, account_id, **overrides):
+        with patch(
+            "src.services.payment_provider_webhook_verification.get_current_user",
+            return_value={"id": 987654},
+        ), patch(
+            "src.services.mercadopago.create_pix_order",
+            side_effect=self.webhook_order_response,
+        ) as provider:
+
+            response = self.webhook_post(
+                account_id,
+                self.webhook_form(**overrides),
+            )
+
+            return response, provider.call_count
+
+    def test_webhook_admin_start(self):
+        account_id = self.create_validated_test_account()
+
+        response, calls = self.start_webhook_test(account_id)
+
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(calls, 1)
+
+        session = self.webhook_session(account_id)
+
+        self.assertIsNotNone(session)
+        self.assertEqual(session["status"], "pending")
+        self.assertEqual(
+            session["provider_order_id"],
+            "ORD-ADMIN-TEST",
+        )
+
+        account = self.query_one(
+            "SELECT * FROM payment_provider_accounts WHERE id=?",
+            (account_id,),
+        )
+
+        self.assertEqual(account["status"], "validated")
+        self.assertIsNone(account["webhook_verified_at"])
+        self.assertIsNone(account["operational_tested_at"])
+
+    def test_webhook_admin_wrong_password(self):
+        account_id = self.create_validated_test_account()
+
+        response, calls = self.start_webhook_test(
+            account_id,
+            current_password="wrong",
+        )
+
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(calls, 0)
+        self.assertIsNone(self.webhook_session(account_id))
+
+        audit = self.query_one(
+            """SELECT success,details_json
+               FROM payment_provider_audit
+               ORDER BY id DESC LIMIT 1"""
+        )
+
+        self.assertFalse(audit["success"])
+        self.assertIn(
+            "webhook_admin_start",
+            audit["details_json"],
+        )
+        self.assertNotIn("wrong", audit["details_json"])
+
+    def test_webhook_admin_requires_csrf(self):
+        account_id = self.create_validated_test_account()
+
+        data = self.webhook_form()
+        data.pop("csrf_token")
+
+        with patch(
+            "src.services.mercadopago.create_pix_order"
+        ) as provider:
+            self.webhook_post(account_id, data)
+            provider.assert_not_called()
+
+        self.assertIsNone(self.webhook_session(account_id))
+
+    def test_webhook_admin_requires_permission(self):
+        account_id = self.create_validated_test_account()
+
+        self.login(self.other_manager_id)
+
+        with self.client.session_transaction() as session:
+            session["csrf_token"] = "test-csrf-token"
+
+        from flask_wtf.csrf import generate_csrf
+
+        with app.test_request_context():
+            from flask import session
+            session["csrf_token"] = "test-csrf-token"
+            token = generate_csrf()
+
+        with patch(
+            "src.services.mercadopago.create_pix_order"
+        ) as provider:
+            response = self.client.post(
+                f"/administracao/mercado-pago/{account_id}/verificar-webhook",
+                data={
+                    "csrf_token": token,
+                    "operation": "start",
+                    "current_password": "outra-senha",
+                    "payer_email": "payer@example.com",
+                },
+                headers={"Accept": "application/json"},
+            )
+
+            self.assertEqual(response.status_code, 403)
+            provider.assert_not_called()
+
+        self.assertIsNone(self.webhook_session(account_id))
+
+    def test_webhook_admin_rate_limit(self):
+        account_id = self.create_validated_test_account()
+
+        with patch(
+            "src.services.mercadopago.create_pix_order"
+        ) as provider:
+
+            for _ in range(5):
+                response = self.webhook_post(
+                    account_id,
+                    self.webhook_form(
+                        current_password="wrong",
+                    ),
+                )
+                self.assertEqual(response.status_code, 303)
+
+            response = self.webhook_post(
+                account_id,
+                self.webhook_form(),
+            )
+
+            self.assertEqual(response.status_code, 429)
+            provider.assert_not_called()
+
+        self.assertIsNone(self.webhook_session(account_id))
+
+    def test_webhook_admin_rejects_verified_account(self):
+        account_id = self.create_validated_test_account()
+
+        with app.app_context():
+            db = get_db()
+            db.execute(
+                """UPDATE payment_provider_accounts
+                   SET webhook_verified_at=CURRENT_TIMESTAMP
+                   WHERE id=?""",
+                (account_id,),
+            )
+            db.commit()
+
+        response, calls = self.start_webhook_test(account_id)
+
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(calls, 0)
+        self.assertIsNone(self.webhook_session(account_id))
+
+    def test_webhook_admin_prevents_duplicate_order(self):
+        account_id = self.create_validated_test_account()
+
+        first, first_calls = self.start_webhook_test(account_id)
+        second, second_calls = self.start_webhook_test(account_id)
+
+        self.assertEqual(first.status_code, 303)
+        self.assertEqual(second.status_code, 303)
+        self.assertEqual(first_calls, 1)
+        self.assertEqual(second_calls, 0)
+
+        count = self.query_one(
+            """SELECT COUNT(*) AS total
+               FROM payment_provider_webhook_verifications
+               WHERE account_id=?""",
+            (account_id,),
+        )
+
+        self.assertEqual(count["total"], 1)
+
+    def test_webhook_admin_timeout_preserves_session(self):
+        from src.services.mercadopago import MercadoPagoConnectionError
+
+        account_id = self.create_validated_test_account()
+
+        with patch(
+            "src.services.payment_provider_webhook_verification.get_current_user",
+            return_value={"id": 987654},
+        ), patch(
+            "src.services.mercadopago.create_pix_order",
+            side_effect=MercadoPagoConnectionError("timeout"),
+        ) as provider:
+
+            response = self.webhook_post(
+                account_id,
+                self.webhook_form(),
+            )
+
+            self.assertEqual(response.status_code, 303)
+            provider.assert_called_once()
+
+        session = self.webhook_session(account_id)
+
+        self.assertIsNotNone(session)
+        self.assertEqual(session["status"], "pending")
+        self.assertIsNone(session["provider_order_id"])
+        self.assertEqual(
+            session["payer_email"],
+            "payer@example.com",
+        )
+
+    def test_webhook_admin_recovers_original_order(self):
+        self.test_webhook_admin_timeout_preserves_session()
+
+        account = self.query_one(
+            """SELECT id FROM payment_provider_accounts
+               ORDER BY id DESC LIMIT 1"""
+        )
+
+        account_id = account["id"]
+        session = self.webhook_session(account_id)
+
+        order = self.webhook_order_response(
+            "test-token",
+            session["external_reference"],
+            100,
+            session["external_reference"],
+            "payer@example.com",
+        )
+
+        with patch(
+            "src.services.payment_provider_webhook_verification.get_current_user",
+            return_value={"id": 987654},
+        ), patch(
+            "src.services.payment_provider_webhook_verification.get_order",
+            return_value=order,
+        ), patch(
+            "src.services.mercadopago.create_pix_order"
+        ) as provider:
+
+            response = self.webhook_post(
+                account_id,
+                self.webhook_form(
+                    operation="recover",
+                    session_id=session["id"],
+                    provider_order_id=order["id"],
+                ),
+            )
+
+            self.assertEqual(response.status_code, 303)
+            provider.assert_not_called()
+
+        recovered = self.webhook_session(account_id)
+
+        self.assertEqual(
+            recovered["provider_order_id"],
+            order["id"],
+        )
+        self.assertEqual(recovered["status"], "pending")
+
+    def test_webhook_admin_rejects_unrelated_session(self):
+        account_id = self.create_validated_test_account()
+
+        with patch(
+            "src.services.payment_provider_webhook_verification.get_order"
+        ) as provider:
+
+            response = self.webhook_post(
+                account_id,
+                self.webhook_form(
+                    operation="recover",
+                    session_id=999999,
+                    provider_order_id="ORD-UNKNOWN",
+                ),
+            )
+
+            self.assertEqual(response.status_code, 303)
+            provider.assert_not_called()
+
+        self.assertIsNone(self.webhook_session(account_id))
+
+    def test_webhook_admin_activation_remains_blocked(self):
+        account_id = self.create_validated_test_account()
+
+        response, calls = self.start_webhook_test(account_id)
+
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(calls, 1)
+
+        activation = self.client.post(
+            f"/administracao/mercado-pago/{account_id}/ativar",
+            data={"csrf_token": self.csrf()},
+        )
+
+        self.assertEqual(activation.status_code, 409)
+
+        account = self.query_one(
+            "SELECT status FROM payment_provider_accounts WHERE id=?",
+            (account_id,),
+        )
+
+        self.assertEqual(account["status"], "validated")
+
+    def test_webhook_admin_feature_disabled(self):
+        account_id = self.create_validated_test_account()
+        data = self.webhook_form()
+
+        app.config[
+            "MERCADOPAGO_ACCOUNT_MANAGEMENT_ENABLED"
+        ] = False
+
+        with patch(
+            "src.services.mercadopago.create_pix_order"
+        ) as provider:
+
+            response = self.webhook_post(account_id, data)
+
+            self.assertEqual(response.status_code, 404)
+            provider.assert_not_called()
+
+        self.assertIsNone(self.webhook_session(account_id))
+
+
 if __name__ == "__main__":
     unittest.main()

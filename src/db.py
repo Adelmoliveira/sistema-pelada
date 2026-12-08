@@ -104,6 +104,63 @@ CREATE INDEX IF NOT EXISTS idx_payment_provider_audit_account
     ON payment_provider_audit(account_id,created_at,id);
 CREATE INDEX IF NOT EXISTS idx_payment_provider_audit_actor
     ON payment_provider_audit(actor_user_id,created_at,id);
+
+CREATE TABLE IF NOT EXISTS payment_provider_webhook_verifications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+    account_id INTEGER NOT NULL
+        REFERENCES payment_provider_accounts(id) ON DELETE RESTRICT,
+
+    credential_id INTEGER NOT NULL
+        REFERENCES payment_provider_credentials(id) ON DELETE RESTRICT,
+
+    requested_by INTEGER NOT NULL
+        REFERENCES users(id) ON DELETE RESTRICT,
+
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK(status IN ('pending','verified','expired','canceled')),
+
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    expires_at TEXT NOT NULL,
+
+    verified_at TEXT,
+
+    provider_request_id TEXT,
+
+    provider_order_id TEXT,
+
+    external_reference TEXT NOT NULL UNIQUE,
+    payer_email TEXT,
+
+    CHECK(expires_at > created_at),
+
+    CHECK(
+        status <> 'verified'
+        OR (
+            verified_at IS NOT NULL
+            AND provider_request_id IS NOT NULL
+            AND provider_order_id IS NOT NULL
+        )
+    )
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_mp_webhook_verification_pending
+    ON payment_provider_webhook_verifications(account_id)
+    WHERE status='pending';
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_mp_webhook_verification_request
+    ON payment_provider_webhook_verifications(provider_request_id)
+    WHERE provider_request_id IS NOT NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_mp_webhook_verification_order
+    ON payment_provider_webhook_verifications(provider_order_id)
+    WHERE provider_order_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_mp_webhook_verification_history
+    ON payment_provider_webhook_verifications(account_id,created_at);
+
+
 CREATE TABLE IF NOT EXISTS password_reset_tokens (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,

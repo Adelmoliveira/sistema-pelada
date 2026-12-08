@@ -50,8 +50,203 @@
        Exibir exclu&iacute;das ({{disabled_count}})
     </a>
     {% endif %}
-    </div></div><div class="card-body p-0"><div class="table-responsive"><table class="table align-middle mb-0"><thead><tr><th>Conta</th><th>Identidade recebedora</th><th>Estado</th><th>Identidade</th><th>Webhook</th><th>Teste</th><th>Criada por</th><th>A&ccedil;&otilde;es</th></tr></thead><tbody>{% for account in accounts %}<tr><td><strong>{{account['display_name']}}</strong><small class="d-block text-muted">{{account['created_at']|brdate}}</small></td><td>{{account['provider_email_masked'] or ('ID ' ~ account['provider_user_id'] if account['provider_user_id'] else 'Não validada')}}</td><td><span class="badge {{'text-bg-success' if account['status']=='active' else ('text-bg-primary' if account['status']=='validated' else ('text-bg-secondary' if account['status']=='historical' else 'text-bg-warning'))}}">{{'Excluida' if account['status']=='disabled' else account['status']}}</span></td><td>{{'Validada' if account['identity_verified_at'] else 'Pendente'}}</td><td>{{'Verificado' if account['webhook_verified_at'] else 'Pendente'}}</td><td>{{'Concluído' if account['operational_tested_at'] else 'Pendente'}}</td><td>{{account['created_by_name']}}</td>
+    </div></div><div class="card-body p-0"><div class="table-responsive"><table class="table align-middle mb-0"><thead><tr><th>Conta</th><th>Identidade recebedora</th><th>Estado</th><th>Identidade</th><th>Webhook</th><th>Teste</th><th>Criada por</th><th>A&ccedil;&otilde;es</th></tr></thead><tbody>{% for account in accounts %}<tr><td><strong>{{account['display_name']}}</strong><small class="d-block text-muted">{{account['created_at']|brdate}}</small></td><td>{{account['provider_email_masked'] or ('ID ' ~ account['provider_user_id'] if account['provider_user_id'] else 'Não validada')}}</td><td><span class="badge {{'text-bg-success' if account['status']=='active' else ('text-bg-primary' if account['status']=='validated' else ('text-bg-secondary' if account['status']=='historical' else 'text-bg-warning'))}}">{{'Excluida' if account['status']=='disabled' else account['status']}}</span></td><td>{{'Validada' if account['identity_verified_at'] else 'Pendente'}}</td><td>
+      {% set verification = g.mp_verifications.get(account['id']) %}
+      {% if account['webhook_verified_at'] %}
+        <span class="badge text-bg-success">Verificado</span>
+      {% elif verification and verification['status'] == 'pending' %}
+        {% if verification['is_expired'] %}
+          <span class="badge text-bg-warning">
+            Sess&atilde;o expirada
+          </span>
+        {% else %}
+          <span class="badge text-bg-primary">
+            Aguardando webhook
+          </span>
+        {% endif %}
+      {% else %}
+        <span class="badge text-bg-secondary">Pendente</span>
+      {% endif %}
+
+      {% if verification %}
+        <small class="d-block text-muted mt-1">
+          Tentativa #{{verification['id']}}
+        </small>
+
+        {% if verification['provider_order_id'] %}
+          <small class="d-block text-muted text-break">
+            Order: {{verification['provider_order_id']}}
+          </small>
+        {% endif %}
+
+        {% if verification['status'] == 'pending' %}
+          <small class="d-block mt-1">
+            <a href="{{url_for('payment_provider_accounts.dashboard')}}"
+               class="link-primary">
+              Atualizar situa&ccedil;&atilde;o
+            </a>
+          </small>
+        {% endif %}
+      {% endif %}
+    </td><td>{{'Concluído' if account['operational_tested_at'] else 'Pendente'}}</td><td>{{account['created_by_name']}}</td>
     <td>
+    {% if g.mp_verification_schema_available
+          and account['status'] == 'validated'
+          and account['identity_verified_at'] %}
+
+      {% set v = g.mp_verifications.get(account['id']) %}
+
+      {% if not account['webhook_verified_at']
+            or (v and v['status'] == 'pending') %}
+
+      <details class="mb-2">
+        <summary class="btn btn-sm btn-outline-primary">
+          Verificar Webhook
+        </summary>
+
+        <div class="mt-2" style="min-width:240px">
+
+          {% if not account['webhook_verified_at'] and
+                (not v or v['status'] != 'pending'
+                or (v['is_expired']
+                    and not v['external_attempt']
+                    and not v['provider_order_id'])) %}
+
+          <form method="post"
+                action="{{url_for('payment_provider_accounts.manage_webhook_verification', account_id=account['id'])}}">
+
+            <input type="hidden" name="csrf_token"
+                   value="{{csrf_token()}}">
+
+            <input type="hidden" name="operation"
+                   value="start">
+
+            <p class="small text-muted">
+              Gera uma Order administrativa de R$ 1,00,
+              sem movimentar vendas, estoque ou cr&eacute;ditos.
+              N&atilde;o efetue o pagamento nesta etapa.
+            </p>
+
+            <label class="form-label small">
+              E-mail do pagador
+              <input class="form-control form-control-sm mb-2"
+                     type="email" name="payer_email"
+                     maxlength="254" required>
+            </label>
+
+            <label class="form-label small">
+              Confirme sua senha
+              <input class="form-control form-control-sm mb-2"
+                     type="password" name="current_password"
+                     autocomplete="current-password" required>
+            </label>
+
+            <button class="btn btn-sm btn-primary w-100"
+                    type="submit">
+              Iniciar verifica&ccedil;&atilde;o
+            </button>
+
+          </form>
+
+          {% elif v and v['status'] == 'pending' %}
+
+            {% if v['requested_by'] == g.user['id'] %}
+
+              {% if not v['provider_order_id']
+                    and v['external_attempt'] %}
+
+              <form method="post"
+                    action="{{url_for('payment_provider_accounts.manage_webhook_verification', account_id=account['id'])}}">
+
+                <input type="hidden" name="csrf_token"
+                       value="{{csrf_token()}}">
+
+                <input type="hidden" name="operation"
+                       value="recover">
+
+                <input type="hidden" name="session_id"
+                       value="{{v['id']}}">
+
+                <p class="small text-warning">
+                  Localize a Order original no Mercado Pago.
+                  N&atilde;o crie outra cobran&ccedil;a.
+                </p>
+
+                <label class="form-label small">
+                  ID original da Order
+                  <input class="form-control form-control-sm mb-2"
+                         name="provider_order_id"
+                         maxlength="200" required>
+                </label>
+
+                <label class="form-label small">
+                  Confirme sua senha
+                  <input class="form-control form-control-sm mb-2"
+                         type="password" name="current_password"
+                         autocomplete="current-password" required>
+                </label>
+
+                <button class="btn btn-sm btn-outline-primary w-100"
+                        type="submit">
+                  Recuperar Order
+                </button>
+
+              </form>
+
+              {% elif v['provider_order_id']
+                      and v['is_expired'] %}
+
+              <form method="post"
+                    action="{{url_for('payment_provider_accounts.manage_webhook_verification', account_id=account['id'])}}">
+
+                <input type="hidden" name="csrf_token"
+                       value="{{csrf_token()}}">
+
+                <input type="hidden" name="operation"
+                       value="close">
+
+                <input type="hidden" name="session_id"
+                       value="{{v['id']}}">
+
+                <label class="form-label small">
+                  Confirme sua senha
+                  <input class="form-control form-control-sm mb-2"
+                         type="password" name="current_password"
+                         autocomplete="current-password" required>
+                </label>
+
+                <button class="btn btn-sm btn-outline-warning w-100"
+                        type="submit">
+                  Consultar encerramento
+                </button>
+
+              </form>
+
+              {% else %}
+
+                <p class="small text-muted">
+                  Tentativa em andamento.
+                  Aguarde e atualize a situa&ccedil;&atilde;o.
+                </p>
+
+              {% endif %}
+
+            {% else %}
+
+              <p class="small text-warning">
+                Tentativa iniciada por outro gestor.
+              </p>
+
+            {% endif %}
+
+          {% endif %}
+
+        </div>
+      </details>
+
+      {% endif %}
+    {% endif %}
+
     {% if account['status'] in ['validating','validated','validation_failed']
           and not account['activated_at'] %}
       <details>
