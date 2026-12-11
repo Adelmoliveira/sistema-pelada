@@ -81,6 +81,7 @@ def dashboard():
             (selected_date,),
         ).fetchone()
         summary, history, previous_session = None, [], None
+        history_page, history_pages, history_total = 1, 1, 0
         sales_page_rows, sales_page, sales_pages, sales_total = [], 1, 1, 0
     else:
         session = get_session(db, selected_date)
@@ -94,12 +95,20 @@ def dashboard():
         sales_pages = max(1, (sales_total + 9) // 10)
         sales_page = min(sales_page, sales_pages)
         sales_page_rows = all_sales[(sales_page - 1) * 10:sales_page * 10]
+        history_total = db.execute(
+            "SELECT COUNT(*) AS total FROM cash_sessions"
+        ).fetchone()["total"]
+        history_pages = max(1, (history_total + 9) // 10)
+        history_page = min(_history_page("history_page"), history_pages)
+        history_offset = (history_page - 1) * 10
+
         history = db.execute(
             """SELECT s.*,op.name opened_by_name,cl.name closed_by_name
             FROM cash_sessions s
             LEFT JOIN users op ON op.id=s.opened_by
             LEFT JOIN users cl ON cl.id=s.closed_by
-            ORDER BY s.business_date DESC LIMIT 31"""
+            ORDER BY s.business_date DESC LIMIT ? OFFSET ?""",
+            (10, history_offset),
         ).fetchall()
         previous_session = db.execute(
             """SELECT * FROM cash_sessions WHERE status='closed' AND business_date<?
@@ -111,6 +120,9 @@ def dashboard():
         cash_session=session,
         summary=summary,
         history=history,
+        history_page=history_page,
+        history_pages=history_pages,
+        history_total=history_total,
         account_labels=ACCOUNT_LABELS,
         category_labels=CATEGORY_LABELS,
         today=local_today(),

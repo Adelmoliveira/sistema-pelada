@@ -6360,6 +6360,261 @@ class MercadoPagoFlowTest(unittest.TestCase):
         self.assertIn("#12", first)
         self.assertIn("#2", second)
 
+    def test_automatic_cash_closing_preserves_current_and_closed_sessions(self):
+        from src.services.cash_register import close_expired_cash_registers
+
+        today = local_today()
+        old_date = (today - timedelta(days=3)).isoformat()
+        yesterday = (today - timedelta(days=1)).isoformat()
+        closed_date = (today - timedelta(days=5)).isoformat()
+
+        with app.app_context():
+            db = get_db()
+
+            for business_date in (old_date, yesterday, today.isoformat()):
+                db.execute(
+                    """INSERT INTO cash_sessions
+                    (business_date,opening_cash_cents,opening_bank_cents,status)
+                    VALUES(?,10000,50000,'open')""",
+                    (business_date,),
+                )
+
+            db.execute(
+                """INSERT INTO cash_sessions
+                (business_date,status,expected_cash_cents,
+                 expected_bank_cents,counted_cash_cents,counted_bank_cents)
+                VALUES(?,'closed',1000,2000,1000,2000)""",
+                (closed_date,),
+            )
+
+            for method, amount in (("Dinheiro", 300), ("Pix", 500)):
+                db.execute(
+                    """INSERT INTO sales
+                    (player_id,payment_method,total_cents,paid,paid_at)
+                    VALUES(?,?,?,1,?)""",
+                    (self.player_id, method, amount,
+                     f"{yesterday} 15:00:00"),
+                )
+
+            session = get_session(db, yesterday)
+
+            db.execute(
+                """INSERT INTO cash_movements
+                (session_id,account,direction,category,
+                 amount_cents,description,created_by)
+                VALUES(?,'cash','out','expense',200,?,?)""",
+                (session["id"], "Despesa de teste", self.user_id),
+            )
+
+            db.commit()
+
+            previous_closed = dict(get_session(db, closed_date))
+            current_open = dict(get_session(db, today.isoformat()))
+
+            result = close_expired_cash_registers(db)
+            self.assertEqual(result["closed"], 2)
+
+            for business_date in (old_date, yesterday):
+                closed = get_session(db, business_date)
+                self.assertEqual(closed["status"], "closed")
+                self.assertIsNotNone(closed["closed_at"])
+                self.assertIsNone(closed["closed_by"])
+                self.assertIsNone(closed["counted_cash_cents"])
+                self.assertIsNone(closed["counted_bank_cents"])
+                self.assertIsNone(closed["cash_difference_cents"])
+                self.assertIsNone(closed["bank_difference_cents"])
+
+            closed = get_session(db, yesterday)
+            self.assertEqual(closed["expected_cash_cents"], 10100)
+            self.assertEqual(closed["expected_bank_cents"], 50500)
+
+            self.assertEqual(
+                dict(get_session(db, closed_date)), previous_closed
+            )
+            self.assertEqual(
+                dict(get_session(db, today.isoformat())), current_open
+            )
+
+            snapshot = dict(closed)
+
+            second = close_expired_cash_registers(db)
+            self.assertEqual(second["closed"], 0)
+            self.assertEqual(
+                dict(get_session(db, yesterday)), snapshot
+            )
+
+    def test_automatic_cash_closing_cron_security(self):
+        from unittest.mock import patch
+
+        endpoint = "/cron/close-expired-cash-registers"
+
+        with patch.dict(app.config, {
+            "CRON_SECRET": "cash-test-secret",
+            "CRON_ENABLED": True,
+        }):
+            self.assertEqual(
+                self.client.get(endpoint).status_code, 401
+            )
+
+            self.assertEqual(
+                self.client.get(
+                    endpoint,
+                    headers={"Authorization": "Bearer invalid"},
+                ).status_code, 401
+            )
+
+            with patch.dict(app.config, {"CRON_ENABLED": False}):
+                response = self.client.get(
+                    endpoint,
+                    headers={"Authorization": "Bearer cash-test-secret"},
+                )
+                self.assertEqual(response.status_code, 403)
+
+            response = self.client.get(
+                endpoint,
+                headers={"Authorization": "Bearer cash-test-secret"},
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertTrue(response.get_json()["ok"])
+
+    def test_automatic_cash_closing_rolls_back_on_failure(self):
+        from unittest.mock import patch
+        from src.services.cash_register import close_expired_cash_registers
+
+        dates = [
+            (local_today() - timedelta(days=i)).isoformat()
+            for i in (2, 1)
+        ]
+
+        with app.app_context():
+            db = get_db()
+
+            for business_date in dates:
+                db.execute(
+                    """INSERT INTO cash_sessions
+                    (business_date,status) VALUES(?,'open')""",
+                    (business_date,),
+                )
+
+            db.commit()
+
+            with patch(
+                "src.services.cash_register.session_summary",
+                side_effect=[
+                    {"expected_cash": 1000, "expected_bank": 2000},
+                    RuntimeError("Simulated failure"),
+                ],
+            ):
+                with self.assertRaises(RuntimeError):
+                    close_expired_cash_registers(db)
+
+            for business_date in dates:
+                session = get_session(db, business_date)
+                self.assertEqual(session["status"], "open")
+                self.assertIsNone(session["closed_at"])
+
+    def test_cash_history_is_paginated_by_ten(self):
+        with self.client.session_transaction() as session:
+            session["user_id"] = self.user_id
+
+        dates = [
+            (local_today() - timedelta(days=i)).isoformat()
+            for i in range(1, 36)
+        ]
+
+        with app.app_context():
+            db = get_db()
+            for business_date in dates:
+                db.execute(
+                    """INSERT INTO cash_sessions
+                    (business_date, status)
+                    VALUES(?, 'open')""",
+                    (business_date,),
+                )
+            db.commit()
+
+        for page_number in range(1, 5):
+            response = self.client.get(
+                f"/cash?history_page={page_number}"
+            )
+            self.assertEqual(response.status_code, 200)
+            html = response.get_data(as_text=True)
+
+            expected = dates[
+                (page_number - 1) * 10:page_number * 10
+            ]
+
+            for business_date in dates:
+                marker = f"date={business_date}"
+                if business_date in expected:
+                    self.assertIn(marker, html)
+                else:
+                    self.assertNotIn(marker, html)
+
+    def test_cash_history_handles_invalid_pages(self):
+        with self.client.session_transaction() as session:
+            session["user_id"] = self.user_id
+
+        dates = [
+            (local_today() - timedelta(days=i)).isoformat()
+            for i in range(1, 13)
+        ]
+
+        with app.app_context():
+            db = get_db()
+            for business_date in dates:
+                db.execute(
+                    """INSERT INTO cash_sessions
+                    (business_date, status)
+                    VALUES(?, 'open')""",
+                    (business_date,),
+                )
+            db.commit()
+
+        for invalid in ("0", "-1", "abc"):
+            response = self.client.get(
+                f"/cash?history_page={invalid}"
+            )
+            self.assertEqual(response.status_code, 200)
+            html = response.get_data(as_text=True)
+            self.assertIn(f"date={dates[0]}", html)
+            self.assertNotIn(f"date={dates[-1]}", html)
+
+        response = self.client.get("/cash?history_page=999")
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+        self.assertIn(f"date={dates[-1]}", html)
+        self.assertNotIn(f"date={dates[0]}", html)
+
+    def test_cash_history_pagination_does_not_expose_staff_balances(self):
+        with app.app_context():
+            db = get_db()
+            staff = db.execute(
+                """INSERT INTO users
+                (username,name,password_hash,role)
+                VALUES('staff-pagination','Staff Pagination','hash','staff')"""
+            )
+            staff_id = staff.lastrowid
+            yesterday = (local_today() - timedelta(days=1)).isoformat()
+            db.execute(
+                """INSERT INTO cash_sessions
+                (business_date,status,expected_cash_cents,expected_bank_cents)
+                VALUES(?, 'closed', 123456, 987654)""",
+                (yesterday,),
+            )
+            db.commit()
+
+        with self.client.session_transaction() as session:
+            session["user_id"] = staff_id
+
+        response = self.client.get("/cash?history_page=2")
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+        self.assertNotIn(f"date={yesterday}", html)
+        self.assertNotIn("1.234,56", html)
+        self.assertNotIn("9.876,54", html)
+        self.assertNotIn('aria-label="Paginacao do historico de caixas"', html)
+
     def test_staff_operates_cash_register_without_receiving_financial_balances(self):
         yesterday = (local_today() - timedelta(days=1)).isoformat()
         with app.app_context():
