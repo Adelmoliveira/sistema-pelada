@@ -78,6 +78,27 @@ def available_membership_months(db, player_id, year, today):
     return months
 
 
+def membership_due_summary(db, player_id, today):
+    """Return current-year unpaid dues through the current month."""
+    try:
+        months = available_membership_months(
+            db, player_id, today.year, today
+        )
+    except ValueError:
+        return None
+
+    cutoff = f"{today.year}-{today.month:02d}"
+    due = [month for month in months if month <= cutoff]
+
+    if not due:
+        return None
+
+    return {
+        "months_count": len(due),
+        "amount_cents": len(due) * MONTHLY_FEE_CENTS,
+    }
+
+
 def validate_membership_selection(db, player_id, months, today):
     """Validate selected months and calculate the amount server-side."""
 

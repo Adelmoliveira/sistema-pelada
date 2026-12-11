@@ -705,8 +705,18 @@ def sale():
         "SELECT id,name,event_date FROM bar_events WHERE status='open' ORDER BY event_date DESC,id DESC"
     ).fetchall() if g.user["role"] in ("manager", "staff") else []
     product_groups = [group for group in ("Bebidas", "Alimentos", "Salgados", "Outros", SPORTS_MATERIAL_CATEGORY) if any(product["group"] == group for product in product_data)]
+    membership_due = None
+    if g.user["role"] == "client" and g.user["player_id"]:
+        from src.services.membership_payments import membership_due_summary
+        from src.utils import local_today
+
+        membership_due = membership_due_summary(
+            db, int(g.user["player_id"]), local_today()
+        )
+
     return render_template(
         "sale.html",
+        membership_due=membership_due,
         players=player_rows,
         products=product_rows,
         product_data=product_data,

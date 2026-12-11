@@ -47,6 +47,154 @@ class MembershipClientTest(unittest.TestCase):
             session.clear()
             session["user_id"] = self.client_id
 
+    def test_sale_shows_membership_due_alert(self):
+        self.setup_membership_client()
+
+        with patch(
+            "src.utils.local_today",
+            return_value=date(2026, 2, 15),
+        ):
+            response = self.client.get("/sale")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b'id="membership-due-alert"', response.data)
+        self.assertIn(b"R$ 30,00", response.data)
+        self.assertIn(b"Regularizar", response.data)
+        self.assertIn(b'href="/mensalidades/"', response.data)
+
+    def test_sale_hides_alert_for_manager(self):
+        self.setup_membership_client()
+        self.login_manager()
+
+        response = self.client.get("/sale")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn(b'id="membership-due-alert"', response.data)
+
+    def test_sale_hides_alert_for_exempt_player(self):
+        self.setup_membership_client()
+
+        with app.app_context():
+            db = get_db()
+            db.execute(
+                "UPDATE players SET membership_type='exempt' WHERE id=?",
+                (self.player_id,),
+            )
+            db.commit()
+
+        response = self.client.get("/sale")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn(b'id="membership-due-alert"', response.data)
+
+    def test_sale_alert_disappears_after_payment(self):
+        self.setup_membership_client()
+
+        with patch(
+            "src.utils.local_today",
+            return_value=date(2026, 1, 15),
+        ):
+            before = self.client.get("/sale")
+            self.assertEqual(before.status_code, 200)
+            self.assertIn(b'id="membership-due-alert"', before.data)
+
+            with app.app_context():
+                db = get_db()
+                payment_id = db.execute(
+                    """INSERT INTO membership_payments
+                       (player_id,amount_cents,months_count,
+                        start_month,payment_method)
+                       VALUES (?,1500,1,'2026-01','Pix')""",
+                    (self.player_id,),
+                ).lastrowid
+
+                db.execute(
+                    """INSERT INTO membership_months
+                       (payment_id,player_id,month)
+                       VALUES (?,?,'2026-01')""",
+                    (payment_id, self.player_id),
+                )
+                db.commit()
+
+            after = self.client.get("/sale")
+
+        self.assertEqual(after.status_code, 200)
+        self.assertNotIn(b'id="membership-due-alert"', after.data)
+
+    def test_sale_shows_membership_due_alert(self):
+        self.setup_membership_client()
+
+        with patch(
+            "src.utils.local_today",
+            return_value=date(2026, 2, 15),
+        ):
+            response = self.client.get("/sale")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b'id="membership-due-alert"', response.data)
+        self.assertIn(b"R$ 30,00", response.data)
+        self.assertIn(b"Regularizar", response.data)
+        self.assertIn(b'href="/mensalidades/"', response.data)
+
+    def test_sale_hides_alert_for_manager(self):
+        self.setup_membership_client()
+        self.login_manager()
+
+        response = self.client.get("/sale")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn(b'id="membership-due-alert"', response.data)
+
+    def test_sale_hides_alert_for_exempt_player(self):
+        self.setup_membership_client()
+
+        with app.app_context():
+            db = get_db()
+            db.execute(
+                "UPDATE players SET membership_type='exempt' WHERE id=?",
+                (self.player_id,),
+            )
+            db.commit()
+
+        response = self.client.get("/sale")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn(b'id="membership-due-alert"', response.data)
+
+    def test_sale_alert_disappears_after_payment(self):
+        self.setup_membership_client()
+
+        with patch(
+            "src.utils.local_today",
+            return_value=date(2026, 1, 15),
+        ):
+            before = self.client.get("/sale")
+            self.assertEqual(before.status_code, 200)
+            self.assertIn(b'id="membership-due-alert"', before.data)
+
+            with app.app_context():
+                db = get_db()
+                payment_id = db.execute(
+                    """INSERT INTO membership_payments
+                       (player_id,amount_cents,months_count,
+                        start_month,payment_method)
+                       VALUES (?,1500,1,'2026-01','Pix')""",
+                    (self.player_id,),
+                ).lastrowid
+
+                db.execute(
+                    """INSERT INTO membership_months
+                       (payment_id,player_id,month)
+                       VALUES (?,?,'2026-01')""",
+                    (payment_id, self.player_id),
+                )
+                db.commit()
+
+            after = self.client.get("/sale")
+
+        self.assertEqual(after.status_code, 200)
+        self.assertNotIn(b'id="membership-due-alert"', after.data)
+
     def test_client_can_view_memberships(self):
         self.setup_membership_client()
 
