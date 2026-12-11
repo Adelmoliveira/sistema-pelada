@@ -133,12 +133,43 @@
 <div class="card shadow-sm border-0 mb-4"><div class="card-header bg-white py-3 d-flex justify-content-between align-items-center"><h2 class="h5 mb-0">Vendas contabilizadas</h2><span class="badge text-bg-light">{{sales_total}} venda(s)</span></div><div class="table-responsive"><table class="table align-middle mb-0"><thead><tr><th>Horário</th><th>Pedido</th><th>Peladeiro</th><th>Pagamento</th><th class="text-end">Valor</th></tr></thead><tbody>
   {% for sale in sales_page_rows %}<tr><td>{{sale.payment_date|brdate}}</td><td>#{{sale.id}}</td><td>{{sale.player_name}}</td><td>{{sale.payment_label}}</td><td class="text-end fw-bold">{{sale.total_cents|money}}</td></tr>
   {% else %}<tr><td colspan="5" class="text-center text-muted py-4">Nenhuma venda paga nesta data.</td></tr>{% endfor %}
-</tbody></table></div>{% if sales_pages > 1 %}<nav class="p-3" aria-label="Paginação das vendas"><ul class="pagination justify-content-end mb-0"><li class="page-item {{'disabled' if sales_page == 1}}"><a class="page-link" href="{{url_for('cash.dashboard',date=selected_date,sales_page=sales_page-1)}}">Anterior</a></li>{% for number in range(1, sales_pages + 1) %}<li class="page-item {{'active' if number == sales_page}}"><a class="page-link" href="{{url_for('cash.dashboard',date=selected_date,sales_page=number)}}">{{number}}</a></li>{% endfor %}<li class="page-item {{'disabled' if sales_page == sales_pages}}"><a class="page-link" href="{{url_for('cash.dashboard',date=selected_date,sales_page=sales_page+1)}}">Próxima</a></li></ul></nav>{% endif %}</div>
+</tbody></table></div>{% if sales_pages > 1 %}<nav class="p-3" aria-label="Paginação das vendas"><ul class="pagination justify-content-end mb-0"><li class="page-item {{'disabled' if sales_page == 1}}"><a class="page-link" href="{{url_for('cash.dashboard',date=selected_date,history_page=history_page,sales_page=sales_page-1)}}">Anterior</a></li>{% for number in range(1, sales_pages + 1) %}<li class="page-item {{'active' if number == sales_page}}"><a class="page-link" href="{{url_for('cash.dashboard',date=selected_date,history_page=history_page,sales_page=number)}}">{{number}}</a></li>{% endfor %}<li class="page-item {{'disabled' if sales_page == sales_pages}}"><a class="page-link" href="{{url_for('cash.dashboard',date=selected_date,history_page=history_page,sales_page=sales_page+1)}}">Próxima</a></li></ul></nav>{% endif %}</div>
 {% endif %}
 
 <div class="card shadow-sm border-0 mt-4 d-print-none"><div class="card-header bg-white py-3"><h2 class="h5 mb-0">Histórico de caixas</h2></div><div class="table-responsive"><table class="table table-hover align-middle mb-0"><thead><tr><th>Data</th><th>Status</th><th>Dinheiro esperado</th><th>Conta esperada</th><th>Diferença total</th><th></th></tr></thead><tbody>
-  {% for item in history %}<tr><td>{{item.business_date[8:10]}}/{{item.business_date[5:7]}}/{{item.business_date[0:4]}}</td><td><span class="badge {{'text-bg-success' if item.status == 'open' else ('text-bg-warning' if item.counted_cash_cents is none else 'text-bg-secondary')}}">{{'Aberto' if item.status == 'open' else ('Pendente' if item.counted_cash_cents is none else 'Fechado')}}</span></td><td>{{item.expected_cash_cents|money if item.status == 'closed' else 'Em andamento'}}</td><td>{{item.expected_bank_cents|money if item.status == 'closed' else 'Em andamento'}}</td><td>{% if item.status == 'closed' and item.counted_cash_cents is not none %}{{((item.cash_difference_cents or 0)+(item.bank_difference_cents or 0))|money}}{% elif item.status == 'closed' %}Pendente{% else %}—{% endif %}</td><td><a class="btn btn-sm btn-outline-primary" href="{{url_for('cash.dashboard',date=item.business_date)}}">Ver</a></td></tr>
+  {% for item in history %}<tr><td>{{item.business_date[8:10]}}/{{item.business_date[5:7]}}/{{item.business_date[0:4]}}</td><td><span class="badge {{'text-bg-success' if item.status == 'open' else ('text-bg-warning' if item.counted_cash_cents is none else 'text-bg-secondary')}}">{{'Aberto' if item.status == 'open' else ('Pendente' if item.counted_cash_cents is none else 'Fechado')}}</span></td><td>{{item.expected_cash_cents|money if item.status == 'closed' else 'Em andamento'}}</td><td>{{item.expected_bank_cents|money if item.status == 'closed' else 'Em andamento'}}</td><td>{% if item.status == 'closed' and item.counted_cash_cents is not none %}{{((item.cash_difference_cents or 0)+(item.bank_difference_cents or 0))|money}}{% elif item.status == 'closed' %}Pendente{% else %}—{% endif %}</td><td><a class="btn btn-sm btn-outline-primary" href="{{url_for('cash.dashboard',date=item.business_date,history_page=history_page)}}">Ver</a></td></tr>
   {% else %}<tr><td colspan="6" class="text-muted">Nenhum caixa registrado.</td></tr>{% endfor %}
-</tbody></table></div></div>
+</tbody></table></div>
+{% if history_total > 0 %}
+<div class="card-footer d-flex flex-wrap justify-content-between align-items-center gap-2">
+  <small class="text-muted">
+    Registros {{(history_page - 1) * 10 + 1}} a
+    {{[history_page * 10, history_total]|min}}
+    de {{history_total}}
+  </small>
+  {% if history_pages > 1 %}
+  <nav aria-label="Paginacao do historico de caixas">
+    <div class="btn-group btn-group-sm">
+      {% if history_page > 1 %}
+      <a class="btn btn-outline-secondary"
+         href="{{url_for('cash.dashboard',date=selected_date,sales_page=sales_page,history_page=history_page-1)}}">Anterior</a>
+      {% else %}
+      <button class="btn btn-outline-secondary" disabled>Anterior</button>
+      {% endif %}
+      <span class="btn btn-outline-secondary disabled">
+        {{history_page}} / {{history_pages}}
+      </span>
+      {% if history_page < history_pages %}
+      <a class="btn btn-outline-secondary"
+         href="{{url_for('cash.dashboard',date=selected_date,sales_page=sales_page,history_page=history_page+1)}}">Pr&oacute;xima</a>
+      {% else %}
+      <button class="btn btn-outline-secondary" disabled>Pr&oacute;xima</button>
+      {% endif %}
+    </div>
+  </nav>
+  {% endif %}
+</div>
+{% endif %}
+</div>
 {% endif %}
 {% endblock %}

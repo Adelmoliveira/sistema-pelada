@@ -6360,6 +6360,108 @@ class MercadoPagoFlowTest(unittest.TestCase):
         self.assertIn("#12", first)
         self.assertIn("#2", second)
 
+    def test_cash_history_is_paginated_by_ten(self):
+        with self.client.session_transaction() as session:
+            session["user_id"] = self.user_id
+
+        dates = [
+            (local_today() - timedelta(days=i)).isoformat()
+            for i in range(1, 36)
+        ]
+
+        with app.app_context():
+            db = get_db()
+            for business_date in dates:
+                db.execute(
+                    """INSERT INTO cash_sessions
+                    (business_date, status)
+                    VALUES(?, 'open')""",
+                    (business_date,),
+                )
+            db.commit()
+
+        for page_number in range(1, 5):
+            response = self.client.get(
+                f"/cash?history_page={page_number}"
+            )
+            self.assertEqual(response.status_code, 200)
+            html = response.get_data(as_text=True)
+
+            expected = dates[
+                (page_number - 1) * 10:page_number * 10
+            ]
+
+            for business_date in dates:
+                marker = f"date={business_date}"
+                if business_date in expected:
+                    self.assertIn(marker, html)
+                else:
+                    self.assertNotIn(marker, html)
+
+    def test_cash_history_handles_invalid_pages(self):
+        with self.client.session_transaction() as session:
+            session["user_id"] = self.user_id
+
+        dates = [
+            (local_today() - timedelta(days=i)).isoformat()
+            for i in range(1, 13)
+        ]
+
+        with app.app_context():
+            db = get_db()
+            for business_date in dates:
+                db.execute(
+                    """INSERT INTO cash_sessions
+                    (business_date, status)
+                    VALUES(?, 'open')""",
+                    (business_date,),
+                )
+            db.commit()
+
+        for invalid in ("0", "-1", "abc"):
+            response = self.client.get(
+                f"/cash?history_page={invalid}"
+            )
+            self.assertEqual(response.status_code, 200)
+            html = response.get_data(as_text=True)
+            self.assertIn(f"date={dates[0]}", html)
+            self.assertNotIn(f"date={dates[-1]}", html)
+
+        response = self.client.get("/cash?history_page=999")
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+        self.assertIn(f"date={dates[-1]}", html)
+        self.assertNotIn(f"date={dates[0]}", html)
+
+    def test_cash_history_pagination_does_not_expose_staff_balances(self):
+        with app.app_context():
+            db = get_db()
+            staff = db.execute(
+                """INSERT INTO users
+                (username,name,password_hash,role)
+                VALUES('staff-pagination','Staff Pagination','hash','staff')"""
+            )
+            staff_id = staff.lastrowid
+            yesterday = (local_today() - timedelta(days=1)).isoformat()
+            db.execute(
+                """INSERT INTO cash_sessions
+                (business_date,status,expected_cash_cents,expected_bank_cents)
+                VALUES(?, 'closed', 123456, 987654)""",
+                (yesterday,),
+            )
+            db.commit()
+
+        with self.client.session_transaction() as session:
+            session["user_id"] = staff_id
+
+        response = self.client.get("/cash?history_page=2")
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+        self.assertNotIn(f"date={yesterday}", html)
+        self.assertNotIn("1.234,56", html)
+        self.assertNotIn("9.876,54", html)
+        self.assertNotIn('aria-label="Paginacao do historico de caixas"', html)
+
     def test_staff_operates_cash_register_without_receiving_financial_balances(self):
         yesterday = (local_today() - timedelta(days=1)).isoformat()
         with app.app_context():
