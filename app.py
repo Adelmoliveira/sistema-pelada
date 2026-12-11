@@ -20,6 +20,7 @@ from src.routes.players import bp as players_bp
 from src.routes.products import bp as products_bp
 from src.routes.sales import bp as sales_bp
 from src.routes.credits import bp as credits_bp
+from src.routes.memberships import bp as memberships_bp
 from src.routes.finance import bp as finance_bp
 from src.routes.infra import bp as infra_bp
 from src.routes.maintenance import bp as maintenance_bp
@@ -132,6 +133,7 @@ app.register_blueprint(players_bp)
 app.register_blueprint(products_bp)
 app.register_blueprint(sales_bp)
 app.register_blueprint(credits_bp)
+app.register_blueprint(memberships_bp)
 app.register_blueprint(finance_bp)
 app.register_blueprint(infra_bp)
 app.register_blueprint(maintenance_bp)

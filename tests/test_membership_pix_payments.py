@@ -881,3 +881,32 @@ def test_recovery_preserves_attempted_reservation(db):
     ).fetchone()[0] == 1
 
     assert_no_membership_settlement(db)
+
+
+def test_review_blocks_new_charge_after_release(db):
+    charge = reserve(db, ["2026-01"])
+
+    with db:
+        db.execute(
+            """UPDATE membership_pix_charges
+               SET status='requires_review'
+               WHERE id=?""",
+            (charge["id"],),
+        )
+
+        db.execute(
+            """UPDATE membership_pix_charge_months
+               SET reserved=0 WHERE charge_id=?""",
+            (charge["id"],),
+        )
+
+    for origin in ("app", "email", "admin"):
+        with pytest.raises(ValueError, match="revisao financeira"):
+            reserve(db, ["2026-01"], origin=origin)
+
+    assert db.execute(
+        "SELECT COUNT(*) FROM membership_pix_charges"
+    ).fetchone()[0] == 1
+
+    other = reserve(db, ["2026-02"])
+    assert other["id"] != charge["id"]

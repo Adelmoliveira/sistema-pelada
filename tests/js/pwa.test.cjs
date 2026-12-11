@@ -296,3 +296,54 @@ test('activation network failure does not show success or silently disable conse
   assert.equal(app.nodes['manager-push-status'].textContent,'Não foi possível concluir a operação. Verifique a conexão e tente novamente.');
   assert.equal(consent.checked,true);assert.equal(enable.hidden,false);assert.equal(enable.disabled,false);
 });
+
+
+test('membership financial routes never use cache', async () => {
+    let calls = 0;
+
+    const sw = worker(async (_request, options) => {
+        calls++;
+        assert.equal(options.cache, 'no-store');
+        return new Response('private');
+    });
+
+    const routes = [
+        ['/mensalidades/', 'GET'],
+        ['/mensalidades/pagar', 'POST'],
+        ['/mensalidades/status/1', 'GET']
+    ];
+
+    for (const [path, method] of routes) {
+        const response = await sw.event('fetch', {
+            request: {
+                url: 'https://gpcta.test' + path,
+                method,
+                mode: 'cors'
+            }
+        });
+
+        assert.equal(await response.text(), 'private');
+    }
+
+    assert.equal(calls, 3);
+    assert.equal(sw.writes, 0);
+
+    const offline = worker(async () => {
+        throw Error('offline');
+    });
+
+    await offline.event('install');
+
+    await assert.rejects(
+        offline.event('fetch', {
+            request: {
+                url: 'https://gpcta.test/mensalidades/',
+                method: 'GET',
+                mode: 'navigate'
+            }
+        }),
+        /offline/
+    );
+
+    assert.equal(offline.writes, 0);
+});

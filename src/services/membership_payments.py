@@ -190,6 +190,23 @@ def reserve_membership_pix_charge(
 
         selected = set(selection["months"])
 
+        review_rows = db.execute(
+            """SELECT m.month
+               FROM membership_pix_charge_months m
+               JOIN membership_pix_charges c
+                 ON c.id=m.charge_id
+               WHERE m.player_id=?
+                 AND c.status='requires_review'""",
+            (player_id,),
+        ).fetchall()
+
+        if selected.intersection(
+            row["month"] for row in review_rows
+        ):
+            raise ValueError(
+                "Mensalidade em revisao financeira."
+            )
+
         reserved = db.execute(
             """SELECT m.charge_id, m.month
                FROM membership_pix_charge_months m

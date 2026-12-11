@@ -1,0 +1,266 @@
+{% extends "base.html" %}
+{% from "macros/membership_icons.html" import membership_icon %}
+{% block title %}Minhas mensalidades{% endblock %}
+
+{% block content %}
+<div class="container-fluid py-3"
+     style="max-width:760px"
+     id="membership-page"
+     data-monthly-fee="{{ monthly_fee_cents }}"
+     data-pix-enabled="{{ 'true' if pix_enabled else 'false' }}"
+     data-purchase-url="{{ url_for('memberships.purchase') }}">
+
+    <h1 class="h3 mb-1">Minhas mensalidades</h1>
+    <p class="text-muted">
+        Mensalidade de manuten&ccedil;&atilde;o
+        &middot; {{ monthly_fee_cents|money }}/m&ecirc;s
+    </p>
+
+    <h2 class="h5 text-center my-3">{{ year }}</h2>
+
+    <div class="row g-2 mb-3">
+        <div class="col-6">
+            <div class="card shadow-sm h-100">
+                <div class="card-body">
+                    <small class="text-muted">Total pago</small>
+                    <div class="fs-4 fw-bold text-success">
+                        {{ paid_cents|money }}
+                    </div>
+                    <small>{{ paid_count }} mensalidade(s)</small>
+                </div>
+            </div>
+        </div>
+
+        <div class="col-6">
+            <div class="card shadow-sm h-100">
+                <div class="card-body">
+                    <small class="text-muted">Saldo restante</small>
+                    <div class="fs-4 fw-bold">
+                        {{ remaining_cents|money }}
+                    </div>
+                    <small>{{ remaining_count }} mensalidade(s)</small>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    {% if exempt %}
+    <div class="alert alert-success">
+        <strong>Voc&ecirc; possui isen&ccedil;&atilde;o de mensalidades.</strong>
+    </div>
+    {% elif eligibility_error %}
+    <div class="alert alert-warning">
+        {{ eligibility_error }}
+    </div>
+    {% endif %}
+
+    {% if open_charges %}
+    <div class="card shadow-sm mb-3">
+        <div class="card-body">
+            <h2 class="h6">Cobran&ccedil;as Pix em aberto</h2>
+
+            {% for charge in open_charges %}
+            <div class="border rounded p-3 mb-2">
+                <div class="d-flex justify-content-between gap-2">
+                    <strong>{{ charge.amount_cents|money }}</strong>
+                    <small class="text-warning">
+                        Aguardando confirma&ccedil;&atilde;o
+                    </small>
+                </div>
+
+                <div class="small text-muted my-2">
+                    {{ charge.months|join(', ') }}
+                </div>
+
+                <button type="button"
+                        class="btn btn-outline-primary w-100 membership-resume"
+                        data-status-url="{{ url_for('memberships.status', charge_id=charge.id) }}">
+                    Consultar cobran&ccedil;a Pix
+                </button>
+            </div>
+            {% endfor %}
+        </div>
+    </div>
+    {% endif %}
+
+    <div class="card shadow-sm">
+        <div class="card-body">
+            <h2 class="h6 mb-3">Situa&ccedil;&atilde;o das mensalidades</h2>
+
+            <div class="row row-cols-4 g-2">
+
+            {% for month in months %}
+            <div class="col">
+
+                {% if month.selectable %}
+                <input type="checkbox"
+                       class="btn-check membership-month"
+                       id="month-{{ loop.index }}"
+                       value="{{ month.competence }}"
+                       autocomplete="off"
+                       {% if not pix_enabled %}disabled{% endif %}>
+
+                <label class="btn btn-outline-primary w-100
+                              h-100 p-2 text-center"
+                       for="month-{{ loop.index }}">
+                    <strong class="d-block small">{{ month.name }}</strong>
+                    <span class="d-block my-2">
+                        {{ membership_icon("unpaid") }}
+                    </span>
+                    <small>{{ monthly_fee_cents|money }}</small>
+                </label>
+
+                {% else %}
+                <div class="border rounded p-2 text-center h-100"
+                     data-competence="{{ month.competence }}"
+                     data-status="{{ month.status }}">
+
+                    <strong class="d-block small">{{ month.name }}</strong>
+
+                    <span class="d-block my-2">
+                        {% if month.status == "exempt" %}
+                            <span class="text-success">&mdash;</span>
+                        {% elif month.status == "unavailable" %}
+                            <span class="text-muted">&mdash;</span>
+                        {% else %}
+                            {{ membership_icon(month.status) }}
+                        {% endif %}
+                    </span>
+
+                    <small class="text-muted">
+                        {% if month.status in ("manual", "automatic") %}
+                            Pago
+                        {% elif month.status == "pending" %}
+                            Pendente
+                        {% elif month.status == "review" %}
+                            Revis&atilde;o
+                        {% elif month.status == "exempt" %}
+                            Isento
+                        {% else %}
+                            N/A
+                        {% endif %}
+                    </small>
+                </div>
+                {% endif %}
+
+            </div>
+            {% endfor %}
+
+            </div>
+
+            <div class="d-flex flex-wrap gap-3 small mt-3">
+                <span>{{ membership_icon("manual") }} Manual</span>
+                <span>{{ membership_icon("automatic") }} Pix autom&aacute;tico</span>
+                <span>{{ membership_icon("pending") }} Aguardando Pix</span>
+                <span>{{ membership_icon("review") }} Revis&atilde;o</span>
+                <span>{{ membership_icon("unpaid") }} N&atilde;o pago</span>
+            </div>
+
+            {% if not exempt %}
+            <hr>
+
+            <button type="button"
+                    id="membership-select-all"
+                    class="btn btn-outline-secondary w-100 mb-3"
+                    {% if not pix_enabled %}disabled{% endif %}>
+                Selecionar todos os meses restantes
+            </button>
+
+            <small class="text-muted" id="membership-count">
+                0 mensalidade(s) selecionada(s)
+            </small>
+
+            <div class="fs-3 fw-bold mb-3"
+                 id="membership-total">R$ 0,00</div>
+
+            <button type="button"
+                    class="btn btn-success btn-lg w-100"
+                    id="membership-pay"
+                    disabled>
+                Pagar com Pix
+            </button>
+
+            {% if not pix_enabled %}
+            <div class="alert alert-secondary mt-3 mb-0 small">
+                Pagamento Pix de mensalidades em breve.
+            </div>
+            {% endif %}
+
+            {% endif %}
+        </div>
+    </div>
+</div>
+
+<div class="modal fade" id="membership-pix-modal"
+     tabindex="-1"
+     aria-labelledby="membership-pix-title"
+     aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h2 class="modal-title h5" id="membership-pix-title">
+                    Pagamento de mensalidades
+                </h2>
+                <button type="button" class="btn-close"
+                        data-bs-dismiss="modal"
+                        aria-label="Fechar"></button>
+            </div>
+
+            <div class="modal-body text-center">
+                <div class="fs-3 fw-bold mb-3"
+                     id="membership-pix-amount"></div>
+
+                <div class="alert alert-info"
+                     id="membership-pix-status"
+                     role="status"
+                     aria-live="polite">
+                    Gerando Pix...
+                </div>
+
+                <div id="membership-pix-details" hidden>
+                    <img id="membership-pix-image"
+                         class="img-fluid mb-3"
+                         style="max-width:260px"
+                         alt="QR Code Pix">
+
+                    <label for="membership-pix-payload"
+                           class="form-label">
+                        Pix Copia e Cola
+                    </label>
+
+                    <textarea id="membership-pix-payload"
+                              class="form-control"
+                              rows="3" readonly></textarea>
+
+                    <button type="button"
+                            id="membership-pix-copy"
+                            class="btn btn-success w-100 mt-2">
+                        Copiar Pix
+                    </button>
+
+                    <p class="small text-muted mt-3"
+                       id="membership-pix-expiration"></p>
+                </div>
+
+                <p class="small text-muted mb-0">
+                    Pagamento processado pelo Mercado Pago.
+                    A baixa ocorre ap&oacute;s a confirma&ccedil;&atilde;o.
+                </p>
+            </div>
+
+            <div class="modal-footer">
+                <button type="button"
+                        class="btn btn-outline-secondary"
+                        data-bs-dismiss="modal">
+                    Fechar
+                </button>
+            </div>
+        </div>
+    </div>
+</div>
+
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='membership-pix.js') }}" defer></script>
+{% endblock %}

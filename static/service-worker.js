@@ -129,7 +129,7 @@ self.addEventListener("fetch", event => {
   if (url.origin !== self.location.origin) return;
   const financialPaths = [
     "/administracao/mercado-pago", "/pix/", "/creditos", "/finance",
-    "/cron/payment-reminders", "/material-esportivo/"
+    "/cron/payment-reminders", "/material-esportivo/", "/mensalidades"
   ];
   // Financial traffic is always network-only and has no offline fallback.
   if (financialPaths.some(prefix => url.pathname.startsWith(prefix))) {

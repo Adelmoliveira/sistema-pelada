@@ -1,0 +1,39 @@
+{% macro membership_icon(status) %}
+{% set labels = {
+    'manual': 'Baixa manual',
+    'automatic': 'Pix automático',
+    'pending': 'Aguardando Pix',
+    'review': 'Revisão financeira',
+    'unpaid': 'Não pago'
+} %}
+{% set colors = {
+    'manual': '#2563eb',
+    'automatic': '#16a34a',
+    'pending': '#d97706',
+    'review': '#dc2626',
+    'unpaid': '#9ca3af'
+} %}
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="16" height="16" viewBox="0 0 24 24"
+     fill="none" stroke="{{colors[status]}}"
+     stroke-width="2" stroke-linecap="round"
+     stroke-linejoin="round"
+     class="align-middle"
+     role="img" aria-label="{{labels[status]}}"
+     data-membership-status="{{status}}">
+    <title>{{labels[status]}}</title>
+    {% if status in ('manual', 'automatic', 'unpaid') %}
+    <rect x="3" y="3" width="18" height="18" rx="4"/>
+    {% if status != 'unpaid' %}
+    <path d="M7 12l3 3 7-7"/>
+    {% endif %}
+    {% elif status == 'pending' %}
+    <circle cx="12" cy="12" r="10"/>
+    <path d="M12 6v6l-3 2"/>
+    {% elif status == 'review' %}
+    <circle cx="12" cy="12" r="10"/>
+    <path d="M12 7v6"/>
+    <circle cx="12" cy="17" r="0.5"/>
+    {% endif %}
+</svg>
+{% endmacro %}
