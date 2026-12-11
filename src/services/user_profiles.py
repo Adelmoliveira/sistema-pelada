@@ -26,7 +26,7 @@ def replace_profiles(db, user_id, profiles):
         raise ValueError("Usuário não encontrado.")
     db.execute("DELETE FROM user_profiles WHERE user_id=?", (user_id,))
     for profile in selected:
-        db.execute("INSERT INTO user_profiles(user_id,profile) VALUES(?,?)", (user_id, profile))
+        db.execute("INSERT INTO user_profiles(user_id,profile) VALUES(?,?) RETURNING user_id", (user_id, profile))
     # Keep the legacy column as a stable default and compatibility projection.
     legacy = target["role"] if target["role"] in selected else selected[0]
     db.execute("UPDATE users SET role=? WHERE id=?", (legacy, user_id))
