@@ -186,6 +186,65 @@ def session_summary(db, session):
     }
 
 
+def close_expired_cash_registers(db):
+    """Close previous business days without financial reconciliation."""
+    today = local_today().isoformat()
+
+    try:
+        if not db.is_postgres and not db.conn.in_transaction:
+            db.execute("BEGIN IMMEDIATE")
+
+        lock_suffix = " FOR UPDATE" if db.is_postgres else ""
+
+        sessions = db.execute(
+            """SELECT * FROM cash_sessions
+            WHERE status='open' AND business_date<?
+            ORDER BY business_date ASC""" + lock_suffix,
+            (today,),
+        ).fetchall()
+
+        closed_count = 0
+
+        for session in sessions:
+            summary = session_summary(db, session)
+
+            result = db.execute(
+                """UPDATE cash_sessions SET
+                status='closed',
+                counted_cash_cents=NULL,
+                counted_bank_cents=NULL,
+                expected_cash_cents=?,
+                expected_bank_cents=?,
+                cash_difference_cents=NULL,
+                bank_difference_cents=NULL,
+                closing_notes=?,
+                closed_by=NULL,
+                closed_at=CURRENT_TIMESTAMP
+                WHERE id=? AND status='open' AND business_date<?""",
+                (
+                    summary["expected_cash"],
+                    summary["expected_bank"],
+                    "Encerramento automatico pelo sistema; conferencia financeira pendente.",
+                    session["id"],
+                    today,
+                ),
+            )
+
+            if result.rowcount == 1:
+                closed_count += 1
+
+        db.commit()
+
+        return {
+            "closed": closed_count,
+            "business_date_cutoff": today,
+        }
+
+    except Exception:
+        db.rollback()
+        raise
+
+
 def history_rows(db, start_date, end_date, account="", direction="", category="", query=""):
     movement_conditions = ["s.business_date BETWEEN ? AND ?"]
     movement_params = [start_date, end_date]

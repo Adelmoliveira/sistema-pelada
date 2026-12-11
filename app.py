@@ -228,6 +228,7 @@ def load_user_and_protect_routes():
         "finance.process_notification_outbox_cron",
         "finance.process_purchase_observation_cron",
         "finance.expire_pix_checkouts_cron",
+        "finance.close_expired_cash_registers_cron",
         "football.tribute_image",
     }:
         return None

@@ -72,7 +72,12 @@
   <div class="d-flex flex-wrap justify-content-between gap-3"><div><h2 class="h5">Conferência do fechamento</h2><p class="text-muted mb-0">Fechado em {{cash_session.closed_at|brdate}}{% if cash_session.closed_by_name is defined and cash_session.closed_by_name %} por {{cash_session.closed_by_name}}{% endif %}.</p></div>
   {% if current_user.role == 'manager' and cash_session.business_date == today.isoformat() %}<form method="post" action="{{url_for('cash.reopen_register',session_id=cash_session.id)}}" class="d-print-none"><input type="hidden" name="csrf_token" value="{{csrf_token()}}"><button class="btn btn-outline-warning" onclick="return confirm('Reabrir o caixa de hoje para correção?')">Reabrir caixa</button></form>{% endif %}</div>
   {% if cash_session.counted_cash_cents is none or cash_session.counted_bank_cents is none %}
-  <div class="alert alert-warning mt-3">O staff encerrou o expediente. Informe os valores conferidos para concluir o fechamento financeiro.</div>
+  <div class="alert alert-warning mt-3">{% if cash_session.closed_by is none %}
+O sistema encerrou automaticamente o expediente.
+{% else %}
+O staff encerrou o expediente.
+{% endif %}
+Informe os valores conferidos para concluir o fechamento financeiro.</div>
   <form method="post" action="{{url_for('cash.reconcile_register',session_id=cash_session.id)}}" class="row g-3 mt-1 d-print-none">
     <input type="hidden" name="csrf_token" value="{{csrf_token()}}">
     <div class="col-md-6"><label class="form-label">Dinheiro físico conferido</label><div class="input-group"><span class="input-group-text">R$</span><input class="form-control" name="counted_cash" inputmode="decimal" required></div></div>

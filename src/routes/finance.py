@@ -1062,6 +1062,29 @@ def process_purchase_observation_cron():
             db.close()
 
 
+@bp.get("/cron/close-expired-cash-registers")
+def close_expired_cash_registers_cron():
+    if not _cron_authorized():
+        return jsonify(error="Nao autorizado."), 401
+
+    if not current_app.config.get("CRON_ENABLED", False):
+        return jsonify(error="Cron indisponivel neste ambiente."), 403
+
+    from src.services.cash_register import close_expired_cash_registers
+
+    try:
+        result = close_expired_cash_registers(get_db())
+    except Exception:
+        current_app.logger.exception(
+            "Falha no fechamento automatico dos caixas."
+        )
+        return jsonify(ok=False, error="Falha no fechamento automatico."), 503
+
+    response = jsonify(ok=True, **result)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 @bp.get("/cron/expire-pix-checkouts")
 def expire_pix_checkouts_cron():
     if not _cron_authorized():
