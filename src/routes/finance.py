@@ -507,7 +507,50 @@ def finance():
     ).fetchall()
     players_rows = sorted(players_rows, key=lambda player: alphabetical_key(player["name"]))
     exempt_count = db.execute("SELECT COUNT(*) FROM players WHERE active=1 AND membership_type IN ('goalkeeper','board','veteran','collaborator')").fetchone()[0]
-    paid_rows = db.execute("SELECT player_id, month FROM membership_months WHERE month LIKE ?", (f"{year}-%",)).fetchall()
+    paid_rows = db.execute(
+        """SELECT mm.player_id, mm.month,
+                  pc.id AS pix_charge_id
+           FROM membership_months mm
+           LEFT JOIN membership_pix_charges pc
+             ON pc.membership_payment_id=mm.payment_id
+           WHERE mm.month LIKE ?""",
+        (f"{year}-%",),
+    ).fetchall()
+
+    visual_status = {}
+
+    pix_rows = db.execute(
+        """SELECT cm.player_id, cm.month, c.status,
+                  c.creation_attempted_at,
+                  c.mercadopago_order_id
+           FROM membership_pix_charge_months cm
+           JOIN membership_pix_charges c ON c.id=cm.charge_id
+           WHERE cm.month LIKE ?
+             AND (
+                 c.status='requires_review'
+                 OR (
+                     cm.reserved=1
+                     AND c.status IN ('creating','pending','approved')
+                 )
+             )""",
+        (f"{year}-%",),
+    ).fetchall()
+
+    for item in pix_rows:
+        key = (item["player_id"], int(item["month"][-2:]))
+        if item["status"] == "requires_review":
+            visual_status[key] = "review"
+        elif visual_status.get(key) != "review":
+            visual_status[key] = "pending"
+
+    for item in paid_rows:
+        key = (item["player_id"], int(item["month"][-2:]))
+        if visual_status.get(key) != "review":
+            visual_status[key] = (
+                "automatic" if item["pix_charge_id"] is not None
+                else "manual"
+            )
+
     
     paid_by_player = {}
     for row in paid_rows:
@@ -517,6 +560,12 @@ def finance():
         all_status_rows.append({
             "player": player,
             "months": paid_by_player.get(player["id"], set()),
+            "visual_status": {
+                month: visual_status.get(
+                    (player["id"], month), "unpaid"
+                )
+                for month in range(1, 13)
+            },
             "start_month": _membership_start_month(player, year),
         })
 
@@ -556,9 +605,44 @@ def finance():
     history_total = db.execute("SELECT COUNT(*) FROM membership_payments").fetchone()[0]
     history_pages = max(1, (history_total + per_page - 1) // per_page)
     history_page = min(history_page, history_pages)
-    history = db.execute("""SELECT mp.*, p.name player_name FROM membership_payments mp
-        JOIN players p ON p.id=mp.player_id ORDER BY mp.id DESC LIMIT ? OFFSET ?""",
-        (per_page, (history_page - 1) * per_page)).fetchall()
+    history = db.execute(
+        """SELECT mp.*, p.name player_name,
+                  pc.id AS pix_charge_id,
+                  pc.status AS pix_status
+           FROM membership_payments mp
+           JOIN players p ON p.id=mp.player_id
+           LEFT JOIN membership_pix_charges pc
+             ON pc.membership_payment_id=mp.id
+           ORDER BY mp.id DESC LIMIT ? OFFSET ?""",
+        (per_page, (history_page - 1) * per_page),
+    ).fetchall()
+
+    history = [dict(row) for row in history]
+
+    if history:
+        payment_ids = [row["id"] for row in history]
+        placeholders = ",".join("?" for _ in payment_ids)
+
+        competencies = db.execute(
+            f"""SELECT payment_id, month
+                FROM membership_months
+                WHERE payment_id IN ({placeholders})
+                ORDER BY month""",
+            tuple(payment_ids),
+        ).fetchall()
+
+        months_by_payment = {}
+
+        for item in competencies:
+            months_by_payment.setdefault(
+                item["payment_id"], []
+            ).append(item["month"])
+
+        for item in history:
+            item["competencies"] = months_by_payment.get(
+                item["id"], []
+            )
+
         
     collected = db.execute("SELECT COALESCE(SUM(amount_cents),0) FROM membership_payments WHERE created_at>=? AND created_at<?",
                              (f"{year}-01-01", f"{year + 1}-01-01")).fetchone()[0]
@@ -1122,6 +1206,41 @@ def expire_pix_checkouts_cron():
     except (ValueError, PaymentProviderAccountError) as exc:
         return jsonify(error=str(exc)), 503
     return jsonify(ok=True, **result)
+
+
+@bp.get("/cron/reconcile-membership-pix")
+def reconcile_membership_pix_cron():
+    if not _cron_authorized():
+        return jsonify(error="Nao autorizado."), 401
+
+    if not current_app.config.get("CRON_ENABLED", False):
+        return jsonify(error="Cron indisponivel."), 403
+
+    if not current_app.config.get(
+        "EXTERNAL_PAYMENTS_ENABLED", False
+    ):
+        return jsonify(error="Pagamentos externos desabilitados."), 403
+
+    from src.services.membership_pix_recovery import (
+        recover_membership_pix_charges,
+    )
+
+    try:
+        result = recover_membership_pix_charges(
+            get_db(), current_app.config, limit=1
+        )
+    except Exception:
+        current_app.logger.error(
+            "Falha na recuperacao de mensalidades Pix."
+        )
+        return jsonify(ok=False, error="Falha na conciliacao."), 503
+
+    success = result["failed"] == 0
+
+    response = jsonify(ok=success, **result)
+    response.headers["Cache-Control"] = "no-store"
+
+    return response, 200 if success else 503
 
 
 @bp.get("/cron/payment-reminders")

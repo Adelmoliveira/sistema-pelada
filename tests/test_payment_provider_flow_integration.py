@@ -704,6 +704,77 @@ class PaymentProviderFinancialFlowTests(unittest.TestCase):
                 0,
             )
 
+    def test_membership_pix_immediate_settlement(self):
+        from datetime import date
+        from src.services.membership_payments import (
+            create_membership_pix_charge,
+        )
+
+        self.enable_management()
+
+        account_id = self.ready_account(
+            "Mensalidades Imediato",
+            "immediate-membership-token",
+        )
+
+        app.config["MEMBERSHIP_PIX_ENABLED"] = True
+
+        with app.app_context():
+            db = get_db()
+            self.prepare_membership_player(db)
+
+            def fake_order(token, reference, amount, key, email):
+                self.assertEqual(
+                    token, "immediate-membership-token"
+                )
+                self.assertEqual(amount, 3000)
+                self.assertFalse(db.conn.in_transaction)
+
+                return {
+                    "id": "MEM-IMMEDIATE-ORDER",
+                    "external_reference": reference,
+                    "type": "online",
+                    "currency_id": "BRL",
+                    "total_amount": "30.00",
+                    "total_paid_amount": "30.00",
+                    "status": "processed",
+                    "status_detail": "accredited",
+                    "transactions": {
+                        "payments": [{
+                            "id": "MEM-IMMEDIATE-PAYMENT",
+                            "amount": "30.00",
+                            "status": "processed",
+                            "status_detail": "accredited",
+                            "payment_method": {
+                                "id": "pix",
+                                "type": "bank_transfer",
+                            },
+                        }]
+                    },
+                }
+
+            with patch(
+                "src.services.mercadopago.create_pix_order",
+                side_effect=fake_order,
+            ) as api:
+                charge = create_membership_pix_charge(
+                    db,
+                    app.config,
+                    self.player_id,
+                    ["2026-01", "2026-03"],
+                    date(2026, 12, 11),
+                )
+
+            api.assert_called_once()
+
+            self.assertEqual(charge["status"], "settled")
+            self.assertEqual(
+                charge["provider_account_id"], account_id
+            )
+
+        self.assert_membership_webhook_settled(charge["id"])
+
+
     def test_membership_preserves_historical_account(self):
         from datetime import date
         from src.services.membership_payments import (
@@ -802,6 +873,491 @@ class PaymentProviderFinancialFlowTests(unittest.TestCase):
 
             self.assertIsNone(charge["provider_account_id"])
             self.assertIsNone(charge["creation_attempted_at"])
+
+    def prepare_membership_webhook(self, *, early=False):
+        from datetime import date
+        from src.services.membership_payments import (
+            reserve_membership_pix_charge,
+        )
+
+        self.enable_management()
+
+        account_id = self.ready_account(
+            "Mensalidades Webhook",
+            "membership-webhook-token",
+        )
+
+        with app.app_context():
+            db = get_db()
+            self.prepare_membership_player(db)
+
+            charge = reserve_membership_pix_charge(
+                db, self.player_id,
+                ["2026-01", "2026-03"],
+                date(2026, 12, 11),
+            )
+
+            service = PaymentProviderAccountService.from_config(
+                db, app.config
+            )
+
+            service.bind_new_charge(
+                "membership_pix_charge", charge["id"]
+            )
+
+            with db:
+                db.execute(
+                    """UPDATE membership_pix_charges
+                       SET creation_attempted_at=CURRENT_TIMESTAMP
+                       WHERE id=?""",
+                    (charge["id"],),
+                )
+
+                if not early:
+                    db.execute(
+                        """UPDATE membership_pix_charges
+                           SET status='pending',
+                               mercadopago_order_id=?,
+                               mercadopago_payment_id=?
+                           WHERE id=?""",
+                        (
+                            "MEM-WEBHOOK-ORDER",
+                            "MEM-WEBHOOK-PAYMENT",
+                            charge["id"],
+                        ),
+                    )
+
+        order = {
+            "id": "MEM-WEBHOOK-ORDER",
+            "external_reference": charge["external_reference"],
+            "type": "online",
+            "currency_id": "BRL",
+            "status": "processed",
+            "status_detail": "accredited",
+            "total_amount": "30.00",
+            "total_paid_amount": "30.00",
+            "transactions": {
+                "payments": [{
+                    "id": "MEM-WEBHOOK-PAYMENT",
+                    "amount": "30.00",
+                    "status": "processed",
+                    "status_detail": "accredited",
+                    "payment_method": {
+                        "id": "pix",
+                        "type": "bank_transfer",
+                    },
+                }],
+            },
+        }
+
+        return account_id, charge, order
+
+    def send_membership_webhook(
+        self, account_id, order,
+        secret="webhook-Mensalidades Webhook",
+    ):
+        return self.client.post(
+            "/webhooks/mercadopago"
+            "?data.id=MEM-WEBHOOK-ORDER&type=order",
+            headers=self.webhook_headers(
+                "MEM-WEBHOOK-ORDER", secret
+            ),
+            json={
+                "type": "order",
+                "user_id": f"provider-{account_id}",
+                "data": {
+                    "id": "MEM-WEBHOOK-ORDER",
+                    "type": "online",
+                },
+            },
+        )
+
+    def assert_membership_webhook_settled(self, charge_id):
+        with app.app_context():
+            db = get_db()
+
+            charge = db.execute(
+                "SELECT * FROM membership_pix_charges WHERE id=?",
+                (charge_id,),
+            ).fetchone()
+
+            self.assertEqual(charge["status"], "settled")
+            self.assertIsNotNone(charge["membership_payment_id"])
+
+            payment = db.execute(
+                "SELECT * FROM membership_payments WHERE id=?",
+                (charge["membership_payment_id"],),
+            ).fetchone()
+
+            self.assertEqual(payment["amount_cents"], 3000)
+            self.assertEqual(payment["months_count"], 2)
+            self.assertEqual(payment["payment_method"], "Pix")
+
+            months = db.execute(
+                """SELECT month FROM membership_months
+                   WHERE payment_id=? ORDER BY month""",
+                (payment["id"],),
+            ).fetchall()
+
+            self.assertEqual(
+                [row["month"] for row in months],
+                ["2026-01", "2026-03"],
+            )
+
+            movement = db.execute(
+                """SELECT * FROM finance_movements
+                   WHERE source='membership' AND source_id=?""",
+                (payment["id"],),
+            ).fetchone()
+
+            self.assertEqual(movement["account"], "bank")
+            self.assertEqual(movement["direction"], "in")
+            self.assertEqual(movement["amount_cents"], 3000)
+
+            self.assertEqual(
+                db.execute(
+                    "SELECT COUNT(*) FROM membership_payments"
+                ).fetchone()[0],
+                1,
+            )
+
+            self.assertEqual(
+                db.execute(
+                    """SELECT COUNT(*) FROM finance_movements
+                       WHERE source='membership'"""
+                ).fetchone()[0],
+                1,
+            )
+
+            self.assertEqual(
+                db.execute(
+                    """SELECT COUNT(*)
+                       FROM membership_pix_charge_months
+                       WHERE charge_id=? AND reserved=1""",
+                    (charge_id,),
+                ).fetchone()[0],
+                0,
+            )
+
+            self.assertEqual(
+                db.execute("PRAGMA foreign_key_check").fetchall(),
+                [],
+            )
+
+    def assert_membership_webhook_not_settled(self):
+        with app.app_context():
+            db = get_db()
+
+            for table in (
+                "membership_payments",
+                "membership_months",
+                "finance_movements",
+            ):
+                self.assertEqual(
+                    db.execute(
+                        f"SELECT COUNT(*) FROM {table}"
+                    ).fetchone()[0],
+                    0,
+                )
+
+    def test_membership_webhook_settles_payment(self):
+        account_id, charge, order = (
+            self.prepare_membership_webhook()
+        )
+
+        with patch(
+            "src.routes.sales.get_order",
+            return_value=order,
+        ) as api:
+            response = self.send_membership_webhook(
+                account_id, order
+            )
+
+        self.assertEqual(response.status_code, 200)
+        api.assert_called_once_with(
+            "membership-webhook-token",
+            "MEM-WEBHOOK-ORDER",
+        )
+
+        self.assert_membership_webhook_settled(charge["id"])
+
+    def test_membership_webhook_is_idempotent(self):
+        account_id, charge, order = (
+            self.prepare_membership_webhook()
+        )
+
+        with patch(
+            "src.routes.sales.get_order",
+            return_value=order,
+        ):
+            for _ in range(3):
+                response = self.send_membership_webhook(
+                    account_id, order
+                )
+                self.assertEqual(response.status_code, 200)
+
+        self.assert_membership_webhook_settled(charge["id"])
+
+    def test_membership_webhook_rejects_invalid_signature(self):
+        account_id, charge, order = (
+            self.prepare_membership_webhook()
+        )
+
+        with patch(
+            "src.routes.sales.get_order"
+        ) as api:
+            response = self.send_membership_webhook(
+                account_id, order,
+                secret="invalid-secret",
+            )
+
+        self.assertEqual(response.status_code, 401)
+        api.assert_not_called()
+        self.assert_membership_webhook_not_settled()
+
+    def test_membership_webhook_preserves_historical_receiver(self):
+        account_id, charge, order = (
+            self.prepare_membership_webhook()
+        )
+
+        new_account_id = self.ready_account(
+            "Nova Diretoria",
+            "new-director-token",
+        )
+
+        self.assertNotEqual(account_id, new_account_id)
+
+        with patch(
+            "src.routes.sales.get_order",
+            return_value=order,
+        ) as api:
+            response = self.send_membership_webhook(
+                account_id, order
+            )
+
+        self.assertEqual(response.status_code, 200)
+
+        api.assert_called_once_with(
+            "membership-webhook-token",
+            "MEM-WEBHOOK-ORDER",
+        )
+
+        self.assert_membership_webhook_settled(charge["id"])
+
+    def test_membership_webhook_rejects_divergent_amount(self):
+        account_id, charge, order = (
+            self.prepare_membership_webhook()
+        )
+
+        order["total_paid_amount"] = "15.00"
+
+        with patch(
+            "src.routes.sales.get_order",
+            return_value=order,
+        ):
+            response = self.send_membership_webhook(
+                account_id, order
+            )
+
+        self.assertEqual(response.status_code, 409)
+        self.assert_membership_webhook_not_settled()
+
+    def test_membership_webhook_recovers_early_notification(self):
+        account_id, charge, order = (
+            self.prepare_membership_webhook(early=True)
+        )
+
+        with patch(
+            "src.routes.sales.get_order",
+            return_value=order,
+        ):
+            response = self.send_membership_webhook(
+                account_id, order
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assert_membership_webhook_settled(charge["id"])
+
+
+    def test_membership_recovery_without_webhook(self):
+        from src.services.membership_pix_recovery import (
+            recover_membership_pix_charges,
+        )
+
+        account_id, charge, order = (
+            self.prepare_membership_webhook()
+        )
+
+        app.config["MEMBERSHIP_PIX_ENABLED"] = False
+
+        with app.app_context():
+            with patch(
+                "src.services.membership_pix_recovery.get_order",
+                return_value=order,
+            ) as api:
+                result = recover_membership_pix_charges(
+                    get_db(), app.config
+                )
+
+            api.assert_called_once_with(
+                "membership-webhook-token",
+                "MEM-WEBHOOK-ORDER",
+            )
+
+        self.assertEqual(result["checked"], 1)
+        self.assertEqual(result["settled"], 1)
+        self.assertEqual(result["failed"], 0)
+
+        self.assert_membership_webhook_settled(charge["id"])
+
+    def test_membership_recovery_preserves_historical_receiver(self):
+        from src.services.membership_pix_recovery import (
+            recover_membership_pix_charges,
+        )
+
+        account_id, charge, order = (
+            self.prepare_membership_webhook()
+        )
+
+        self.ready_account(
+            "Nova Diretoria Recovery",
+            "new-recovery-token",
+        )
+
+        with app.app_context():
+            with patch(
+                "src.services.membership_pix_recovery.get_order",
+                return_value=order,
+            ) as api:
+                result = recover_membership_pix_charges(
+                    get_db(), app.config
+                )
+
+            api.assert_called_once_with(
+                "membership-webhook-token",
+                "MEM-WEBHOOK-ORDER",
+            )
+
+        self.assertEqual(result["settled"], 1)
+        self.assert_membership_webhook_settled(charge["id"])
+
+    def test_membership_recovery_timeout_preserves_reservation(self):
+        from src.services.membership_pix_recovery import (
+            recover_membership_pix_charges,
+        )
+
+        account_id, charge, order = (
+            self.prepare_membership_webhook()
+        )
+
+        with app.app_context():
+            db = get_db()
+
+            with patch(
+                "src.services.membership_pix_recovery.get_order",
+                side_effect=MercadoPagoConnectionError(
+                    "Simulated timeout"
+                ),
+            ):
+                result = recover_membership_pix_charges(
+                    db, app.config
+                )
+
+            self.assertEqual(result["failed"], 1)
+
+            current = db.execute(
+                "SELECT * FROM membership_pix_charges WHERE id=?",
+                (charge["id"],),
+            ).fetchone()
+
+            self.assertEqual(current["status"], "pending")
+
+            self.assertEqual(
+                db.execute(
+                    """SELECT COUNT(*)
+                       FROM membership_pix_charge_months
+                       WHERE charge_id=? AND reserved=1""",
+                    (charge["id"],),
+                ).fetchone()[0],
+                2,
+            )
+
+        self.assert_membership_webhook_not_settled()
+
+    def test_membership_recovery_expired_releases_months(self):
+        from src.services.membership_pix_recovery import (
+            recover_membership_pix_charges,
+        )
+
+        account_id, charge, order = (
+            self.prepare_membership_webhook()
+        )
+
+        order["status"] = "expired"
+        order["status_detail"] = "expired"
+        order["total_paid_amount"] = "0.00"
+
+        with app.app_context():
+            db = get_db()
+
+            with patch(
+                "src.services.membership_pix_recovery.get_order",
+                return_value=order,
+            ):
+                result = recover_membership_pix_charges(
+                    db, app.config
+                )
+
+            self.assertEqual(result["expired"], 1)
+
+            self.assertEqual(
+                db.execute(
+                    """SELECT COUNT(*)
+                       FROM membership_pix_charge_months
+                       WHERE charge_id=? AND reserved=1""",
+                    (charge["id"],),
+                ).fetchone()[0],
+                0,
+            )
+
+        self.assert_membership_webhook_not_settled()
+
+    def test_membership_recovery_without_order_preserves_charge(self):
+        from src.services.membership_pix_recovery import (
+            recover_membership_pix_charges,
+        )
+
+        account_id, charge, order = (
+            self.prepare_membership_webhook(early=True)
+        )
+
+        with app.app_context():
+            db = get_db()
+
+            with patch(
+                "src.services.membership_pix_recovery.get_order"
+            ) as api:
+                result = recover_membership_pix_charges(
+                    db, app.config
+                )
+
+            api.assert_not_called()
+
+            self.assertEqual(result["checked"], 0)
+            self.assertEqual(result["without_order_id"], 1)
+
+            self.assertEqual(
+                db.execute(
+                    """SELECT COUNT(*)
+                       FROM membership_pix_charge_months
+                       WHERE charge_id=? AND reserved=1""",
+                    (charge["id"],),
+                ).fetchone()[0],
+                2,
+            )
+
+        self.assert_membership_webhook_not_settled()
+
 
     def test_existing_charges_use_historical_or_legacy_origin(self):
         self.enable_management()

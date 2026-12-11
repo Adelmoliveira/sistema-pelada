@@ -470,6 +470,7 @@ class PaymentProviderAccountService:
                 "bar_credit_topups",
                 "bar_installment_payment_attempts",
                 "sports_installment_payment_attempts",
+                "membership_pix_charges",
             )
 
             for table in financial_tables:

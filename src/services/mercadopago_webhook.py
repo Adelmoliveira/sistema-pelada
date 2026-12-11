@@ -22,6 +22,7 @@ TABLES = (
     ("sports_installment", "sports_installment_payment_attempts", "mercado_pago_order_id", "mercado_pago_payment_id"),
     ("sale", "sales", "mercadopago_order_id", "mercadopago_payment_id"),
     ("credit_topup", "bar_credit_topups", "mercadopago_order_id", "mercadopago_payment_id"),
+    ("membership", "membership_pix_charges", "mercadopago_order_id", "mercadopago_payment_id"),
 )
 
 

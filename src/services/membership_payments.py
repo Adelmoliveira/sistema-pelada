@@ -394,6 +394,26 @@ def create_membership_pix_charge(
         provider_status = str(order.get("status") or "")
         provider_detail = str(order.get("status_detail") or "")
 
+        if (
+            provider_status == "processed"
+            and provider_detail == "accredited"
+        ):
+            from src.services.membership_pix_reconciliation import (
+                reconcile_membership_order,
+            )
+
+            reconcile_membership_order(
+                db, order, provider.account_id
+            )
+
+            with db:
+                result = db.execute(
+                    "SELECT * FROM membership_pix_charges WHERE id=?",
+                    (charge_id,),
+                ).fetchone()
+
+                return dict(result)
+
         status = "requires_review"
 
         if provider_status in {"created", "action_required", "pending"}:

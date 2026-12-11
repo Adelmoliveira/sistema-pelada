@@ -2699,7 +2699,25 @@ class MercadoPagoFlowTest(unittest.TestCase):
         self.assertIn(f'<option value="{selected_id}" selected>', filtered)
         self.assertIn("1 peladeiro(s)", filtered)
         self.assertNotIn('aria-label="Paginação dos peladeiros"', filtered)
-        self.assertIn("bg-success", filtered)
+        import re
+
+        rows = re.findall(
+            r'<tr data-membership-player-id="\d+">(.*?)</tr>',
+            filtered,
+            flags=re.DOTALL,
+        )
+
+        self.assertEqual(len(rows), 1)
+
+        states = re.findall(
+            r'data-membership-status="([^"]+)"',
+            rows[0],
+        )
+
+        self.assertEqual(
+            states,
+            ["manual"] + ["unpaid"] * 11,
+        )
 
         cleared = self.client.get(f"/finance?year={year}").get_data(as_text=True)
         self.assertEqual(cleared.count('data-membership-player-id="'), 10)
@@ -6856,6 +6874,127 @@ class MercadoPagoFlowTest(unittest.TestCase):
                 ).fetchone()[0],
                 1500,
             )
+
+    def test_membership_finance_visual_states(self):
+        import re
+        from datetime import date
+        from src.services.membership_payments import (
+            reserve_membership_pix_charge,
+        )
+
+        self.prepare_membership_pix_finance()
+
+        year = local_today().year
+        today = date(year, 12, 31)
+
+        with app.app_context():
+            db = get_db()
+
+            automatic = reserve_membership_pix_charge(
+                db, self.player_id, [f"{year}-02"], today
+            )
+
+            pending = reserve_membership_pix_charge(
+                db, self.player_id, [f"{year}-03"], today
+            )
+
+            review = reserve_membership_pix_charge(
+                db, self.player_id, [f"{year}-04"], today
+            )
+
+            with db:
+                payment_ids = {}
+
+                for month in (1, 2):
+                    competence = f"{year}-{month:02d}"
+
+                    payment_id = db.execute(
+                        """INSERT INTO membership_payments
+                           (player_id, amount_cents, months_count,
+                            start_month, payment_method, notes)
+                           VALUES (?,1500,1,?,'Pix','Teste visual')""",
+                        (self.player_id, competence),
+                    ).lastrowid
+
+                    payment_ids[month] = payment_id
+
+                    db.execute(
+                        """INSERT INTO membership_months
+                           (payment_id, player_id, month)
+                           VALUES (?,?,?)""",
+                        (
+                            payment_id,
+                            self.player_id,
+                            competence,
+                        ),
+                    )
+
+                db.execute(
+                    """UPDATE membership_pix_charges
+                       SET membership_payment_id=?,
+                           status='settled'
+                       WHERE id=?""",
+                    (payment_ids[2], automatic["id"]),
+                )
+
+                db.execute(
+                    """UPDATE membership_pix_charge_months
+                       SET reserved=0 WHERE charge_id=?""",
+                    (automatic["id"],),
+                )
+
+                db.execute(
+                    """UPDATE membership_pix_charges
+                       SET status='pending' WHERE id=?""",
+                    (pending["id"],),
+                )
+
+                db.execute(
+                    """UPDATE membership_pix_charges
+                       SET status='requires_review' WHERE id=?""",
+                    (review["id"],),
+                )
+
+        response = self.client.get(
+            f"/finance?year={year}&player_id={self.player_id}"
+        )
+
+        self.assertEqual(response.status_code, 200)
+
+        html = response.get_data(as_text=True)
+
+        rows = re.findall(
+            rf'<tr data-membership-player-id="{self.player_id}">(.*?)</tr>',
+            html,
+            flags=re.DOTALL,
+        )
+
+        self.assertEqual(len(rows), 1)
+
+        states = re.findall(
+            r'data-membership-status="([^"]+)"',
+            rows[0],
+        )
+
+        self.assertEqual(
+            states,
+            ["manual", "automatic", "pending", "review"]
+            + ["unpaid"] * 8,
+        )
+
+        self.assertIn(
+            f'action="/finance/{payment_ids[1]}/delete"',
+            html,
+        )
+
+        self.assertNotIn(
+            f'action="/finance/{payment_ids[2]}/delete"',
+            html,
+        )
+
+        self.assertIn("Pix autom\u00e1tico", html)
+        self.assertIn("Pix manual", html)
+
 
     def test_membership_pix_blocks_automatic_payment_deletion(self):
         from src.services.membership_payments import (

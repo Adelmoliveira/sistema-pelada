@@ -1,3 +1,4 @@
+from src.services.membership_pix_reconciliation import reconcile_membership_order
 from src.services.sports_installment_reconciliation import (
     find_installment_attempt, installment_withdrawal_allowed, reconcile_installment_order,
 )
@@ -3209,7 +3210,14 @@ def mercadopago_webhook():
         if order.get("currency_id") not in (None, "BRL"):
             raise ValueError("Moeda da cobrança divergente.")
 
-        if charge.entity == "bar_installment":
+        if charge.entity == "membership":
+            if str(order.get("id") or "") != str(data_id or ""):
+                raise ValueError("Identificador da ordem divergente.")
+
+            reconcile_membership_order(
+                db, order, candidate_account_id
+            )
+        elif charge.entity == "bar_installment":
             reconcile_bar_order(db, order)
         elif charge.entity == "sports_installment":
             reconcile_installment_order(db, order)

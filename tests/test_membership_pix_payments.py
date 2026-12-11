@@ -1,4 +1,4 @@
-﻿from datetime import date
+from datetime import date
 import sqlite3
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -406,3 +406,478 @@ def test_concurrent_app_and_email_requests(tmp_path):
 
     finally:
         conn.close()
+
+
+from src.services.membership_pix_reconciliation import (
+    reconcile_membership_order,
+)
+
+
+def prepare_reconciliation(db, months):
+    charge = reserve(db, months)
+
+    # Create a simulated receiver with valid foreign keys.
+    with db:
+        actor_id = db.execute(
+            """INSERT INTO users
+               (username, name, password_hash, role)
+               VALUES (?, ?, ?, ?)""",
+            (
+                "membership-test-manager",
+                "Gestor de teste",
+                "test-only",
+                "manager",
+            ),
+        ).lastrowid
+
+        account_id = db.execute(
+            """INSERT INTO payment_provider_accounts
+               (provider, display_name, provider_user_id,
+                status, created_by)
+               VALUES (?, ?, ?, ?, ?)""",
+            (
+                "mercadopago",
+                "Conta simulada",
+                "membership-test-provider",
+                "active",
+                actor_id,
+            ),
+        ).lastrowid
+
+        assert account_id == 1
+
+        db.execute(
+            """UPDATE membership_pix_charges
+               SET provider_account_id=?,
+                   status='pending',
+                   mercadopago_order_id=?,
+                   mercadopago_payment_id=?
+               WHERE id=?""",
+            (
+                account_id,
+                f"ORDER-{charge['id']}",
+                f"PAY-{charge['id']}",
+                charge["id"],
+            ),
+        )
+
+    assert db.conn.execute(
+        "PRAGMA foreign_keys"
+    ).fetchone()[0] == 1
+
+    assert not db.conn.execute(
+        "PRAGMA foreign_key_check"
+    ).fetchall()
+
+    amount = f"{charge['amount_cents'] / 100:.2f}"
+
+    order = {
+        "id": f"ORDER-{charge['id']}",
+        "external_reference": charge["external_reference"],
+        "type": "online",
+        "currency_id": "BRL",
+        "status": "processed",
+        "status_detail": "accredited",
+        "total_amount": amount,
+        "total_paid_amount": amount,
+        "transactions": {
+            "payments": [{
+                "id": f"PAY-{charge['id']}",
+                "amount": amount,
+                "status": "processed",
+                "status_detail": "accredited",
+                "payment_method": {
+                    "id": "pix",
+                    "type": "bank_transfer",
+                },
+            }],
+        },
+    }
+
+    return charge, order
+
+
+def assert_no_membership_settlement(db):
+    for table in (
+        "membership_payments",
+        "membership_months",
+        "finance_movements",
+    ):
+        assert db.execute(
+            f"SELECT COUNT(*) FROM {table}"
+        ).fetchone()[0] == 0
+
+
+def test_reconciliation_settles_membership(db):
+    charge, order = prepare_reconciliation(db, ["2026-01"])
+
+    assert reconcile_membership_order(db, order, 1) == "settled"
+
+    payment = db.execute(
+        "SELECT * FROM membership_payments"
+    ).fetchone()
+
+    assert payment["amount_cents"] == 1500
+    assert payment["payment_method"] == "Pix"
+    assert payment["months_count"] == 1
+
+    month = db.execute(
+        "SELECT * FROM membership_months"
+    ).fetchone()
+
+    assert month["month"] == "2026-01"
+    assert month["payment_id"] == payment["id"]
+
+    movement = db.execute(
+        "SELECT * FROM finance_movements"
+    ).fetchone()
+
+    assert movement["account"] == "bank"
+    assert movement["direction"] == "in"
+    assert movement["category"] == "membership"
+    assert movement["amount_cents"] == 1500
+    assert movement["source"] == "membership"
+    assert movement["source_id"] == payment["id"]
+    assert movement["created_by"] is None
+
+    settled = db.execute(
+        "SELECT * FROM membership_pix_charges WHERE id=?",
+        (charge["id"],),
+    ).fetchone()
+
+    assert settled["status"] == "settled"
+    assert settled["membership_payment_id"] == payment["id"]
+    assert settled["approved_at"]
+    assert settled["settled_at"]
+
+    assert db.execute(
+        "SELECT reserved FROM membership_pix_charge_months"
+    ).fetchone()[0] == 0
+
+
+def test_reconciliation_nonconsecutive_months(db):
+    months = ["2026-01", "2026-03", "2026-05"]
+    charge, order = prepare_reconciliation(db, months)
+
+    assert reconcile_membership_order(db, order, 1) == "settled"
+
+    actual = db.execute(
+        "SELECT month FROM membership_months ORDER BY month"
+    ).fetchall()
+
+    assert [row["month"] for row in actual] == months
+
+    assert db.execute(
+        "SELECT amount_cents FROM finance_movements"
+    ).fetchone()[0] == 4500
+
+    assert db.execute(
+        "SELECT COUNT(*) FROM membership_payments"
+    ).fetchone()[0] == 1
+
+
+def test_reconciliation_is_idempotent(db):
+    charge, order = prepare_reconciliation(db, ["2026-01"])
+
+    for _ in range(5):
+        assert reconcile_membership_order(
+            db, order, 1
+        ) == "settled"
+
+    for table in (
+        "membership_payments",
+        "membership_months",
+        "finance_movements",
+    ):
+        assert db.execute(
+            f"SELECT COUNT(*) FROM {table}"
+        ).fetchone()[0] == 1
+
+
+def test_reconciliation_pending_does_not_settle(db):
+    charge, order = prepare_reconciliation(db, ["2026-01"])
+
+    order["status"] = "action_required"
+    order["status_detail"] = "waiting_payment"
+    order["total_paid_amount"] = "0.00"
+
+    assert reconcile_membership_order(
+        db, order, 1
+    ) == "pending"
+
+    assert_no_membership_settlement(db)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("total_amount", "14.99"),
+        ("total_paid_amount", "15.01"),
+        ("currency_id", "USD"),
+        ("external_reference", "wrong-reference"),
+    ],
+)
+def test_reconciliation_rejects_divergence(db, field, value):
+    from src.services.mercadopago_webhook import WebhookRoutingError
+
+    charge, order = prepare_reconciliation(db, ["2026-01"])
+    order[field] = value
+
+    with pytest.raises((ValueError, WebhookRoutingError)):
+        reconcile_membership_order(db, order, 1)
+
+    assert_no_membership_settlement(db)
+
+
+def test_reconciliation_rejects_wrong_account(db):
+    from src.services.mercadopago_webhook import WebhookCandidateNotFound
+
+    charge, order = prepare_reconciliation(db, ["2026-01"])
+
+    with pytest.raises(WebhookCandidateNotFound):
+        reconcile_membership_order(db, order, 2)
+
+    assert_no_membership_settlement(db)
+
+
+def test_reconciliation_rolls_back_financial_failure(db):
+    charge, order = prepare_reconciliation(db, ["2026-01"])
+
+    with patch(
+        "src.services.membership_pix_reconciliation."
+        "create_finance_movement",
+        side_effect=RuntimeError("Simulated failure"),
+    ):
+        with pytest.raises(RuntimeError):
+            reconcile_membership_order(db, order, 1)
+
+    assert_no_membership_settlement(db)
+
+    current = db.execute(
+        "SELECT * FROM membership_pix_charges WHERE id=?",
+        (charge["id"],),
+    ).fetchone()
+
+    assert current["status"] == "pending"
+    assert current["membership_payment_id"] is None
+
+    assert db.execute(
+        "SELECT reserved FROM membership_pix_charge_months"
+    ).fetchone()[0] == 1
+
+    # A subsequent valid notification must recover the payment.
+    assert reconcile_membership_order(
+        db, order, 1
+    ) == "settled"
+
+
+def test_reconciliation_late_payment_requires_review(db):
+    charge, order = prepare_reconciliation(db, ["2026-01"])
+
+    with db:
+        db.execute(
+            """UPDATE membership_pix_charges
+               SET status='expired' WHERE id=?""",
+            (charge["id"],),
+        )
+        db.execute(
+            """UPDATE membership_pix_charge_months
+               SET reserved=0 WHERE charge_id=?""",
+            (charge["id"],),
+        )
+
+    assert reconcile_membership_order(
+        db, order, 1
+    ) == "requires_review"
+
+    assert_no_membership_settlement(db)
+
+    current = db.execute(
+        "SELECT * FROM membership_pix_charges WHERE id=?",
+        (charge["id"],),
+    ).fetchone()
+
+    assert current["approved_at"]
+    assert current["last_error"]
+
+
+def test_reconciliation_missing_ledger_requires_review(db):
+    charge, order = prepare_reconciliation(db, ["2026-01"])
+
+    with db:
+        db.execute("DELETE FROM finance_accounts WHERE id=1")
+
+    assert reconcile_membership_order(
+        db, order, 1
+    ) == "requires_review"
+
+    assert_no_membership_settlement(db)
+
+@pytest.mark.parametrize(
+    "provider_status,expected",
+    [
+        ("expired", "expired"),
+        ("canceled", "cancelled"),
+    ],
+)
+def test_reconciliation_terminal_releases_months(
+    db, provider_status, expected
+):
+    charge, order = prepare_reconciliation(db, ["2026-01"])
+
+    order["status"] = provider_status
+    order["status_detail"] = provider_status
+    order["total_paid_amount"] = "0.00"
+
+    assert reconcile_membership_order(
+        db, order, 1
+    ) == expected
+
+    assert_no_membership_settlement(db)
+
+    assert db.execute(
+        "SELECT reserved FROM membership_pix_charge_months"
+    ).fetchone()[0] == 0
+
+    new_charge = reserve(db, ["2026-01"])
+
+    assert new_charge["id"] != charge["id"]
+
+
+def test_reconciliation_terminal_with_money_keeps_reservation(db):
+    charge, order = prepare_reconciliation(db, ["2026-01"])
+
+    order["status"] = "expired"
+    order["status_detail"] = "expired"
+    order["total_paid_amount"] = "15.00"
+
+    assert reconcile_membership_order(
+        db, order, 1
+    ) == "pending"
+
+    assert db.execute(
+        "SELECT reserved FROM membership_pix_charge_months"
+    ).fetchone()[0] == 1
+
+    assert_no_membership_settlement(db)
+
+
+def test_reconciliation_pending_keeps_reservation(db):
+    charge, order = prepare_reconciliation(db, ["2026-01"])
+
+    order["status"] = "action_required"
+    order["status_detail"] = "waiting_payment"
+    order["total_paid_amount"] = "0.00"
+
+    assert reconcile_membership_order(
+        db, order, 1
+    ) == "pending"
+
+    assert db.execute(
+        "SELECT reserved FROM membership_pix_charge_months"
+    ).fetchone()[0] == 1
+
+    assert_no_membership_settlement(db)
+
+
+def test_reconciliation_refund_preserves_financial_history(db):
+    charge, order = prepare_reconciliation(db, ["2026-01"])
+
+    assert reconcile_membership_order(
+        db, order, 1
+    ) == "settled"
+
+    order["status"] = "refunded"
+    order["status_detail"] = "refunded"
+
+    assert reconcile_membership_order(
+        db, order, 1
+    ) == "requires_review"
+
+    current = db.execute(
+        "SELECT * FROM membership_pix_charges WHERE id=?",
+        (charge["id"],),
+    ).fetchone()
+
+    assert current["membership_payment_id"] is not None
+    assert current["last_error"]
+
+    for table in (
+        "membership_payments",
+        "membership_months",
+        "finance_movements",
+    ):
+        assert db.execute(
+            f"SELECT COUNT(*) FROM {table}"
+        ).fetchone()[0] == 1
+
+def test_recovery_releases_abandoned_reservation(db):
+    from src.services.membership_pix_recovery import (
+        release_unattempted_membership_charges,
+    )
+
+    charge = reserve(db, ["2026-01"])
+
+    with db:
+        db.execute(
+            """UPDATE membership_pix_charges
+               SET created_at='2020-01-01 00:00:00'
+               WHERE id=?""",
+            (charge["id"],),
+        )
+
+    assert release_unattempted_membership_charges(db) == 1
+
+    current = db.execute(
+        "SELECT * FROM membership_pix_charges WHERE id=?",
+        (charge["id"],),
+    ).fetchone()
+
+    assert current["status"] == "failed"
+
+    new_charge = reserve(db, ["2026-01"])
+    assert new_charge["id"] != charge["id"]
+
+
+def test_recovery_preserves_recent_reservation(db):
+    from src.services.membership_pix_recovery import (
+        release_unattempted_membership_charges,
+    )
+
+    charge = reserve(db, ["2026-01"])
+
+    assert release_unattempted_membership_charges(db) == 0
+
+    current = db.execute(
+        "SELECT status FROM membership_pix_charges WHERE id=?",
+        (charge["id"],),
+    ).fetchone()
+
+    assert current["status"] == "creating"
+
+
+def test_recovery_preserves_attempted_reservation(db):
+    from src.services.membership_pix_recovery import (
+        release_unattempted_membership_charges,
+    )
+
+    charge = reserve(db, ["2026-01"])
+
+    with db:
+        db.execute(
+            """UPDATE membership_pix_charges
+               SET created_at='2020-01-01 00:00:00',
+                   creation_attempted_at=CURRENT_TIMESTAMP
+               WHERE id=?""",
+            (charge["id"],),
+        )
+
+    assert release_unattempted_membership_charges(db) == 0
+
+    assert db.execute(
+        """SELECT reserved FROM membership_pix_charge_months
+           WHERE charge_id=?""",
+        (charge["id"],),
+    ).fetchone()[0] == 1
+
+    assert_no_membership_settlement(db)

@@ -34,6 +34,10 @@ class MercadoPagoWebhookRoutingTest(unittest.TestCase):
                 id INTEGER PRIMARY KEY, mercado_pago_order_id TEXT,
                 mercado_pago_payment_id TEXT, external_reference TEXT,
                 provider_account_id INTEGER);
+            CREATE TABLE membership_pix_charges(
+                id INTEGER PRIMARY KEY, mercadopago_order_id TEXT,
+                mercadopago_payment_id TEXT, external_reference TEXT,
+                provider_account_id INTEGER);
             INSERT INTO payment_provider_accounts VALUES(1,'mercadopago','seller-old','historical');
             INSERT INTO payment_provider_accounts VALUES(2,'mercadopago','seller-new','active');
         """)
@@ -158,6 +162,107 @@ class MercadoPagoWebhookRoutingTest(unittest.TestCase):
                 self.db,
                 {"id": "ORDER-1", "external_reference": "another-sale"},
                 1,
+            )
+
+
+
+    def test_membership_routes_active_account(self):
+        self.conn.execute(
+            "INSERT INTO membership_pix_charges VALUES"
+            "(1,'MEM-ORDER','MEM-PAY','membership_1_test',2)"
+        )
+        candidate = select_candidate(
+            self.db, {"data": {"id": "MEM-ORDER"}}, "MEM-ORDER"
+        )
+        self.assertEqual(candidate, 2)
+        charge = resolve_authenticated_charge(
+            self.db,
+            {
+                "id": "MEM-ORDER",
+                "external_reference": "membership_1_test",
+                "transactions": {"payments": [{"id": "MEM-PAY"}]},
+            },
+            candidate,
+        )
+        self.assertEqual(charge.entity, "membership")
+        self.assertEqual(charge.entity_id, 1)
+        self.assertEqual(charge.provider_account_id, 2)
+
+    def test_membership_preserves_historical_account(self):
+        self.conn.execute(
+            "INSERT INTO membership_pix_charges VALUES"
+            "(1,'MEM-OLD',NULL,'membership_1_old',1)"
+        )
+        candidate = select_candidate(
+            self.db,
+            {"user_id": "seller-old"},
+            "MEM-OLD",
+        )
+        self.assertEqual(candidate, 1)
+        charge = resolve_authenticated_charge(
+            self.db,
+            {
+                "id": "MEM-OLD",
+                "external_reference": "membership_1_old",
+            },
+            candidate,
+        )
+        self.assertEqual(charge.entity, "membership")
+        self.assertEqual(charge.provider_account_id, 1)
+
+    def test_membership_recovers_by_external_reference(self):
+        self.conn.execute(
+            "INSERT INTO membership_pix_charges VALUES"
+            "(1,NULL,NULL,'membership_1_recovery',2)"
+        )
+        candidate = select_candidate(
+            self.db,
+            {
+                "user_id": "seller-new",
+                "data": {
+                    "external_reference": "membership_1_recovery"
+                },
+            },
+            "MEM-RECOVERY",
+        )
+        self.assertEqual(candidate, 2)
+        charge = resolve_authenticated_charge(
+            self.db,
+            {
+                "id": "MEM-RECOVERY",
+                "external_reference": "membership_1_recovery",
+            },
+            candidate,
+        )
+        self.assertEqual(charge.entity, "membership")
+        self.assertEqual(charge.entity_id, 1)
+
+    def test_membership_rejects_wrong_account(self):
+        self.conn.execute(
+            "INSERT INTO membership_pix_charges VALUES"
+            "(1,'MEM-ORDER',NULL,'membership_1_test',2)"
+        )
+        with self.assertRaises(WebhookCandidateNotFound):
+            resolve_authenticated_charge(
+                self.db,
+                {"id": "MEM-ORDER"},
+                1,
+            )
+
+    def test_membership_rejects_collision_with_sale(self):
+        self.conn.execute(
+            "INSERT INTO membership_pix_charges VALUES"
+            "(1,'COLLISION',NULL,'membership_1_test',2)"
+        )
+        self.conn.execute(
+            "INSERT INTO sales VALUES"
+            "(1,'COLLISION',NULL,'sale-test',2)"
+        )
+        with self.assertRaises(WebhookCandidateAmbiguous):
+            resolve_authenticated_charge(
+                self.db,
+                {"id": "COLLISION"},
+                2,
             )
 
 
