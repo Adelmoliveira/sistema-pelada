@@ -612,6 +612,197 @@ class PaymentProviderFinancialFlowTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT provider_account_id FROM sales").fetchone()[0], account_id)
             self.assertEqual(db.execute("SELECT provider_account_id FROM bar_credit_topups").fetchone()[0], account_id)
 
+
+    def prepare_membership_player(self, db):
+        db.execute(
+            """UPDATE players
+               SET active=1,
+                   membership_type='regular',
+                   football_join_date='2025-01-01'
+               WHERE id=?""",
+            (self.player_id,),
+        )
+
+        if not db.execute(
+            "SELECT 1 FROM finance_accounts WHERE id=1"
+        ).fetchone():
+            db.execute(
+                "INSERT INTO finance_accounts(id) VALUES(1)"
+            )
+
+        db.commit()
+
+    def test_membership_pix_binds_active_account_before_api(self):
+        from datetime import date
+        from src.services.membership_payments import (
+            create_membership_pix_charge,
+        )
+
+        self.enable_management()
+        account_id = self.ready_account(
+            "Mensalidades", "managed-membership-token"
+        )
+
+        app.config["MEMBERSHIP_PIX_ENABLED"] = True
+
+        with app.app_context():
+            db = get_db()
+            self.prepare_membership_player(db)
+
+            def fake_order(token, reference, amount, key, email):
+                self.assertEqual(token, "managed-membership-token")
+                self.assertEqual(amount, 1500)
+                self.assertFalse(db.conn.in_transaction)
+
+                charge = db.execute(
+                    """SELECT provider_account_id
+                       FROM membership_pix_charges
+                       WHERE external_reference=?""",
+                    (reference,),
+                ).fetchone()
+
+                self.assertEqual(charge[0], account_id)
+
+                return {
+                    "id": "MEMBERSHIP-ORDER",
+                    "external_reference": reference,
+                    "total_amount": "15.00",
+                    "status": "action_required",
+                    "transactions": {
+                        "payments": [{
+                            "id": "MEMBERSHIP-PAYMENT",
+                            "amount": "15.00",
+                            "payment_method": {
+                                "id": "pix",
+                                "qr_code": "PIX_SIMULADO"
+                            }
+                        }]
+                    }
+                }
+
+            with patch(
+                "src.services.mercadopago.create_pix_order",
+                side_effect=fake_order,
+            ) as api:
+                charge = create_membership_pix_charge(
+                    db, app.config, self.player_id,
+                    ["2026-01"], date(2026, 12, 11)
+                )
+
+            api.assert_called_once()
+
+            self.assertEqual(charge["status"], "pending")
+            self.assertEqual(
+                charge["provider_account_id"], account_id
+            )
+            self.assertIsNotNone(charge["expires_at"])
+
+            self.assertEqual(
+                db.execute(
+                    "SELECT COUNT(*) FROM membership_payments"
+                ).fetchone()[0],
+                0,
+            )
+
+    def test_membership_preserves_historical_account(self):
+        from datetime import date
+        from src.services.membership_payments import (
+            reserve_membership_pix_charge,
+        )
+
+        self.enable_management()
+
+        old_id = self.ready_account(
+            "Diretoria anterior", "old-membership-token"
+        )
+
+        with app.app_context():
+            db = get_db()
+            self.prepare_membership_player(db)
+
+            charge = reserve_membership_pix_charge(
+                db, self.player_id,
+                ["2026-01"], date(2026, 12, 11)
+            )
+
+            service = PaymentProviderAccountService.from_config(
+                db, app.config
+            )
+
+            service.bind_new_charge(
+                "membership_pix_charge", charge["id"]
+            )
+
+        new_id = self.ready_account(
+            "Nova diretoria", "new-membership-token"
+        )
+
+        with app.app_context():
+            db = get_db()
+
+            service = PaymentProviderAccountService.from_config(
+                db, app.config
+            )
+
+            original = service.bind_new_charge(
+                "membership_pix_charge", charge["id"]
+            )
+
+            self.assertEqual(original.account_id, old_id)
+            self.assertEqual(
+                original.access_token, "old-membership-token"
+            )
+
+            new_charge = reserve_membership_pix_charge(
+                db, self.player_id,
+                ["2026-02"], date(2026, 12, 11)
+            )
+
+            current = service.bind_new_charge(
+                "membership_pix_charge", new_charge["id"]
+            )
+
+            self.assertEqual(current.account_id, new_id)
+            self.assertEqual(
+                current.access_token, "new-membership-token"
+            )
+
+    def test_membership_pix_never_uses_legacy_account(self):
+        from datetime import date
+        from src.services.membership_payments import (
+            create_membership_pix_charge,
+        )
+        from src.services.payment_provider_accounts import (
+            PaymentProviderConfigurationError,
+        )
+
+        app.config["MEMBERSHIP_PIX_ENABLED"] = True
+
+        with app.app_context():
+            db = get_db()
+            self.prepare_membership_player(db)
+
+            with patch(
+                "src.services.mercadopago.create_pix_order"
+            ) as api:
+
+                with self.assertRaises(
+                    PaymentProviderConfigurationError
+                ):
+                    create_membership_pix_charge(
+                        db, app.config, self.player_id,
+                        ["2026-01"], date(2026, 12, 11)
+                    )
+
+                api.assert_not_called()
+
+            charge = db.execute(
+                "SELECT * FROM membership_pix_charges"
+            ).fetchone()
+
+            self.assertIsNone(charge["provider_account_id"])
+            self.assertIsNone(charge["creation_attempted_at"])
+
     def test_existing_charges_use_historical_or_legacy_origin(self):
         self.enable_management()
         old_id = self.ready_account("Antiga", "old-access-token")

@@ -769,6 +769,96 @@ CREATE TABLE IF NOT EXISTS membership_months (
     month TEXT NOT NULL,
     UNIQUE(player_id, month)
 );
+-- Membership Pix infrastructure.
+-- Additive migration. No financial settlement or historical changes.
+
+CREATE TABLE IF NOT EXISTS membership_pix_charges (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    player_id INTEGER NOT NULL
+        REFERENCES players(id) ON DELETE RESTRICT,
+    provider_account_id INTEGER
+        REFERENCES payment_provider_accounts(id) ON DELETE RESTRICT,
+    membership_payment_id INTEGER UNIQUE
+        REFERENCES membership_payments(id) ON DELETE RESTRICT,
+
+    amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+    months_count INTEGER NOT NULL
+        CHECK (months_count BETWEEN 1 AND 12),
+
+    external_reference TEXT NOT NULL UNIQUE,
+    idempotency_key TEXT NOT NULL UNIQUE,
+
+    mercadopago_order_id TEXT UNIQUE,
+    mercadopago_payment_id TEXT UNIQUE,
+
+    status TEXT NOT NULL DEFAULT 'creating'
+        CHECK (status IN (
+            'creating',
+            'pending',
+            'approved',
+            'settled',
+            'expired',
+            'cancelled',
+            'failed',
+            'requires_review'
+        )),
+
+    provider_status TEXT NOT NULL DEFAULT '',
+    provider_status_detail TEXT NOT NULL DEFAULT '',
+
+    qr_code TEXT,
+    qr_code_base64 TEXT,
+
+    payer_email TEXT NOT NULL,
+    creation_attempted_at TEXT,
+
+    origin TEXT NOT NULL
+        CHECK (origin IN ('app', 'email', 'admin')),
+
+    last_error TEXT NOT NULL DEFAULT '',
+
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    expires_at TEXT,
+    approved_at TEXT,
+    settled_at TEXT,
+
+    UNIQUE (id, player_id)
+);
+
+CREATE TABLE IF NOT EXISTS membership_pix_charge_months (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+    charge_id INTEGER NOT NULL,
+    player_id INTEGER NOT NULL,
+
+    month TEXT NOT NULL
+        CHECK (length(month) = 7 AND substr(month,5,1) = '-' AND substr(month,1,1) BETWEEN '0' AND '9' AND substr(month,2,1) BETWEEN '0' AND '9' AND substr(month,3,1) BETWEEN '0' AND '9' AND substr(month,4,1) BETWEEN '0' AND '9' AND substr(month,6,2) IN ('01','02','03','04','05','06','07','08','09','10','11','12')),
+
+    amount_cents INTEGER NOT NULL
+        CHECK (amount_cents > 0),
+
+    reserved INTEGER NOT NULL DEFAULT 1 CHECK(reserved IN (0,1)),
+
+    FOREIGN KEY (charge_id, player_id)
+        REFERENCES membership_pix_charges(id, player_id)
+        ON DELETE RESTRICT,
+
+    UNIQUE (charge_id, month)
+);
+
+CREATE INDEX IF NOT EXISTS idx_membership_pix_charges_player
+    ON membership_pix_charges(player_id, created_at);
+
+CREATE INDEX IF NOT EXISTS idx_membership_pix_charges_status
+    ON membership_pix_charges(status, expires_at);
+
+CREATE INDEX IF NOT EXISTS idx_membership_pix_charges_provider
+    ON membership_pix_charges(provider_account_id);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_membership_pix_month_reserved
+    ON membership_pix_charge_months(player_id, month)
+    WHERE reserved = 1;
 CREATE TABLE IF NOT EXISTS finance_accounts (
     id INTEGER PRIMARY KEY CHECK(id = 1),
     opening_cash_cents INTEGER NOT NULL DEFAULT 0 CHECK(opening_cash_cents >= 0),

@@ -6727,6 +6727,217 @@ class MercadoPagoFlowTest(unittest.TestCase):
                 (12000, 68000, -345, 110),
             )
 
+
+    def prepare_membership_pix_finance(self):
+        with self.client.session_transaction() as session:
+            session["user_id"] = self.user_id
+
+        with app.app_context():
+            db = get_db()
+
+            db.execute(
+                """UPDATE players
+                   SET active=1,
+                       membership_type='regular',
+                       football_join_date='2025-01-01'
+                   WHERE id=?""",
+                (self.player_id,),
+            )
+
+            if not db.execute(
+                "SELECT 1 FROM finance_accounts WHERE id=1"
+            ).fetchone():
+                db.execute(
+                    "INSERT INTO finance_accounts(id) VALUES(1)"
+                )
+
+            db.commit()
+
+    def test_membership_pix_blocks_manual_duplicate(self):
+        from src.services.membership_payments import (
+            reserve_membership_pix_charge,
+        )
+
+        self.prepare_membership_pix_finance()
+
+        today = local_today()
+        month = f"{today.year}-01"
+
+        with app.app_context():
+            db = get_db()
+
+            reserve_membership_pix_charge(
+                db, self.player_id, [month], today
+            )
+
+        response = self.client.post(
+            "/finance",
+            data={
+                "player_id": self.player_id,
+                "start_month": month,
+                "months_count": "1",
+                "payment_method": "Pix",
+                "notes": "Tentativa duplicada",
+            },
+        )
+
+        self.assertEqual(response.status_code, 302)
+
+        with app.app_context():
+            db = get_db()
+
+            self.assertEqual(
+                db.execute(
+                    "SELECT COUNT(*) FROM membership_payments"
+                ).fetchone()[0],
+                0,
+            )
+
+            self.assertEqual(
+                db.execute(
+                    """SELECT COUNT(*) FROM finance_movements
+                       WHERE source='membership'"""
+                ).fetchone()[0],
+                0,
+            )
+
+    def test_membership_pix_allows_other_manual_month(self):
+        from src.services.membership_payments import (
+            reserve_membership_pix_charge,
+        )
+
+        self.prepare_membership_pix_finance()
+
+        today = local_today()
+        reserved_month = f"{today.year}-02"
+        manual_month = f"{today.year}-01"
+
+        with app.app_context():
+            db = get_db()
+
+            reserve_membership_pix_charge(
+                db, self.player_id, [reserved_month], today
+            )
+
+        response = self.client.post(
+            "/finance",
+            data={
+                "player_id": self.player_id,
+                "start_month": manual_month,
+                "months_count": "1",
+                "payment_method": "Pix",
+                "notes": "Recebimento manual permitido",
+            },
+        )
+
+        self.assertEqual(response.status_code, 302)
+
+        with app.app_context():
+            db = get_db()
+
+            payment = db.execute(
+                "SELECT * FROM membership_payments"
+            ).fetchone()
+
+            self.assertIsNotNone(payment)
+            self.assertEqual(payment["amount_cents"], 1500)
+
+            self.assertEqual(
+                db.execute(
+                    "SELECT month FROM membership_months"
+                ).fetchone()[0],
+                manual_month,
+            )
+
+            self.assertEqual(
+                db.execute(
+                    """SELECT amount_cents FROM finance_movements
+                       WHERE source='membership'"""
+                ).fetchone()[0],
+                1500,
+            )
+
+    def test_membership_pix_blocks_automatic_payment_deletion(self):
+        from src.services.membership_payments import (
+            reserve_membership_pix_charge,
+        )
+
+        self.prepare_membership_pix_finance()
+
+        today = local_today()
+        month = f"{today.year}-01"
+
+        with app.app_context():
+            db = get_db()
+
+            charge = reserve_membership_pix_charge(
+                db, self.player_id, [month], today
+            )
+
+            with db:
+                payment_id = db.execute(
+                    """INSERT INTO membership_payments
+                       (player_id, amount_cents, months_count,
+                        start_month, payment_method, notes)
+                       VALUES (?,1500,1,?,'Pix','Automatico')""",
+                    (self.player_id, month),
+                ).lastrowid
+
+                db.execute(
+                    """INSERT INTO membership_months
+                       (payment_id, player_id, month)
+                       VALUES (?,?,?)""",
+                    (payment_id, self.player_id, month),
+                )
+
+                db.execute(
+                    """UPDATE membership_pix_charges
+                       SET membership_payment_id=?,
+                           status='settled'
+                       WHERE id=?""",
+                    (payment_id, charge["id"]),
+                )
+
+                db.execute(
+                    """UPDATE membership_pix_charge_months
+                       SET reserved=0 WHERE charge_id=?""",
+                    (charge["id"],),
+                )
+
+        response = self.client.post(
+            f"/finance/{payment_id}/delete"
+        )
+
+        self.assertEqual(response.status_code, 302)
+
+        with app.app_context():
+            db = get_db()
+
+            self.assertIsNotNone(
+                db.execute(
+                    """SELECT id FROM membership_payments
+                       WHERE id=?""",
+                    (payment_id,),
+                ).fetchone()
+            )
+
+            self.assertEqual(
+                db.execute(
+                    """SELECT COUNT(*) FROM membership_months
+                       WHERE payment_id=?""",
+                    (payment_id,),
+                ).fetchone()[0],
+                1,
+            )
+
+            self.assertEqual(
+                db.execute(
+                    """SELECT COUNT(*) FROM finance_movements
+                       WHERE source='membership_reversal'"""
+                ).fetchone()[0],
+                0,
+            )
+
     def test_finance_and_bar_keep_separate_balances_with_audited_transfers(self):
         with self.client.session_transaction() as session:
             session["user_id"] = self.user_id

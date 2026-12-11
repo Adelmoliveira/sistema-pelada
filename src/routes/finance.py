@@ -36,6 +36,11 @@ from src.services.push_notifications import (
     send_weekly_tribute_notifications,
 )
 from src.utils import SAO_PAULO, alphabetical_key, money, brdate, cents, month_bounds, add_months, local_today
+from src.services.membership_payments import MONTHLY_FEE_CENTS, membership_start_month as _membership_start_month
+from src.services.membership_payments import (
+    lock_membership_player,
+    ensure_membership_months_not_reserved,
+)
 
 bp = Blueprint("finance", __name__)
 
@@ -78,16 +83,6 @@ def _weekly_tribute_cron_authorized():
     return bool(expected_hash) and hmac.compare_digest(supplied_hash, expected_hash)
 
 
-def _membership_start_month(player, year):
-    """Return the first billable month in *year*, or None when unknown/future."""
-    raw = (player["football_join_date"] or "").strip()
-    try:
-        joined = date.fromisoformat(raw + "-01" if len(raw) == 7 else raw[:10])
-    except (TypeError, ValueError):
-        return None
-    if joined.year > year:
-        return None
-    return joined.month if joined.year == year else 1
 
 
 def _finance_ledger_filters():
@@ -458,7 +453,7 @@ def monthly_sales_pdf():
 @roles_allowed("manager")
 def finance():
     db = get_db()
-    monthly_fee = 1500
+    monthly_fee = MONTHLY_FEE_CENTS
     if request.method == "POST":
         try:
             if not db.execute("SELECT 1 FROM finance_accounts WHERE id=1").fetchone():
@@ -472,6 +467,10 @@ def finance():
             covered_months = add_months(start_month, months_count)
             amount = monthly_fee * months_count
             with db:
+                lock_membership_player(db, player_id)
+                ensure_membership_months_not_reserved(
+                    db, player_id, covered_months
+                )
                 cur = db.execute("""INSERT INTO membership_payments
                     (player_id,amount_cents,months_count,start_month,payment_method,notes)
                     VALUES(?,?,?,?,?,?)""", (player_id, amount, months_count, start_month,
@@ -600,6 +599,24 @@ def delete_membership_payment(payment_id):
             flash("Recebimento não encontrado.", "warning")
             return redirect(request.referrer or url_for("finance.finance"))
         with db:
+            lock_membership_player(db, payment["player_id"])
+
+            automatic = db.execute(
+                """SELECT id FROM membership_pix_charges
+                   WHERE membership_payment_id=?""",
+                (payment_id,),
+            ).fetchone()
+
+            if automatic:
+                flash(
+                    "Pagamento automatico via Mercado Pago. "
+                    "Utilize o procedimento de conciliacao ou estorno.",
+                    "warning",
+                )
+                return redirect(
+                    request.referrer or url_for("finance.finance")
+                )
+
             original = db.execute(
                 "SELECT * FROM finance_movements WHERE source='membership' AND source_id=?",
                 (payment_id,),

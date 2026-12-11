@@ -8,6 +8,7 @@ from email.message import EmailMessage
 from src.utils import alphabetical_key, money
 from src.services.push_notifications import send_player_push
 from src.services.static_pix_policy import reminder_templates
+from src.services.membership_payments import MONTHLY_FEE_CENTS
 
 
 MONTH_NAMES = (
@@ -38,7 +39,7 @@ def get_reminder_settings(db):
     return db.execute("SELECT * FROM reminder_settings ORDER BY id LIMIT 1").fetchone()
 
 
-def outstanding_players(db, today, monthly_fee=1500):
+def outstanding_players(db, today, monthly_fee=MONTHLY_FEE_CENTS):
     players = db.execute(
         "SELECT id,name,email,football_join_date FROM players "
         "WHERE active=1 AND membership_type='regular'"

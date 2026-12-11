@@ -55,6 +55,9 @@ app.config.update(
     MERCADOPAGO_ACCOUNT_MANAGEMENT_ENABLED=os.environ.get(
         "MERCADOPAGO_ACCOUNT_MANAGEMENT_ENABLED", "false"
     ).strip().lower() in {"1", "true", "yes", "on"},
+    MEMBERSHIP_PIX_ENABLED=os.environ.get(
+        "MEMBERSHIP_PIX_ENABLED", "false"
+    ).strip().lower() in {"1", "true", "yes", "on"},
     PAYMENT_CREDENTIALS_ENCRYPTION_KEY=os.environ.get(
         "PAYMENT_CREDENTIALS_ENCRYPTION_KEY"
     ),

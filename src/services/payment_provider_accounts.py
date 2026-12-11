@@ -128,6 +128,7 @@ class PaymentProviderAccountService:
             "credit_topup": "bar_credit_topups",
             "bar_installment_attempt": "bar_installment_payment_attempts",
             "sports_installment_attempt": "sports_installment_payment_attempts",
+            "membership_pix_charge": "membership_pix_charges",
         }
         table = tables.get(entity)
         if table is None:
@@ -147,6 +148,10 @@ class PaymentProviderAccountService:
             if bound_account_id is not None:
                 return self.resolve_for_existing_charge(bound_account_id)
             resolved = self.resolve_for_new_charge()
+            if entity == "membership_pix_charge" and resolved.account_id is None:
+                raise PaymentProviderConfigurationError(
+                    "Mensalidades exigem uma conta Mercado Pago gerenciada ativa."
+                )
             self.db.execute(
                 f"UPDATE {table} SET provider_account_id=? WHERE id=? "
                 "AND provider_account_id IS NULL",

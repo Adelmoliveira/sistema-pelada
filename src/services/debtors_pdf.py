@@ -9,6 +9,7 @@ from reportlab.lib.units import mm
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 from src.utils import money
+from src.services.membership_payments import MONTHLY_FEE_CENTS
 
 
 NAVY = colors.HexColor("#073B5C")
@@ -18,7 +19,7 @@ LIGHT_GRAY = colors.HexColor("#F4F6F7")
 TEXT = colors.HexColor("#183042")
 
 
-def build_debtors_pdf(debtors, today, monthly_fee=1500):
+def build_debtors_pdf(debtors, today, monthly_fee=MONTHLY_FEE_CENTS):
     output = BytesIO()
     document = SimpleDocTemplate(
         output,

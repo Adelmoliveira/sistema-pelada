@@ -42,7 +42,7 @@ def _request(method, path, access_token, payload=None, idempotency_key=None):
         raise MercadoPagoConnectionError("Não foi possível conectar ao Mercado Pago.") from exc
 
 
-def create_pix_order(access_token, external_reference, amount_cents, idempotency_key, payer_email):
+def create_pix_order(access_token, external_reference, amount_cents, idempotency_key, payer_email, *, expiration_time="PT30M"):
     amount = f"{amount_cents / 100:.2f}"
     payload = {
         "type": "online",
@@ -53,7 +53,7 @@ def create_pix_order(access_token, external_reference, amount_cents, idempotency
             "payments": [{
                 "amount": amount,
                 "payment_method": {"id": "pix", "type": "bank_transfer"},
-                "expiration_time": "PT30M",
+                "expiration_time": expiration_time,
             }]
         },
         "payer": {"email": payer_email},
