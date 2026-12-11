@@ -1074,7 +1074,14 @@ def send_reminders_now():
         flash("Configure GMAIL_SMTP_USER e GMAIL_APP_PASSWORD na Vercel antes de enviar.", "danger")
         return redirect(url_for("finance.reminders"))
     try:
-        result = dispatch_reminders(get_db(), get_reminder_settings(get_db()), sender, password, local_today())
+        result = dispatch_reminders(
+            get_db(),
+            get_reminder_settings(get_db()),
+            sender,
+            password,
+            local_today(),
+            config=current_app.config,
+        )
     except StaticPixPolicyError:
         current_app.logger.warning("Envio bloqueado: política de dados financeiros indisponível.")
         flash("Não foi possível validar com segurança o conteúdo dos lembretes.", "danger")
@@ -1245,7 +1252,15 @@ def reconcile_membership_pix_cron():
 
 @bp.get("/cron/payment-reminders")
 def payment_reminders_cron():
-    secret = current_app.config.get("CRON_SECRET") or ""
+    batch_only = request.args.get("batch") == "1"
+
+    secret_key = (
+        "MEMBERSHIP_REMINDER_CRON_SECRET"
+        if batch_only
+        else "CRON_SECRET"
+    )
+
+    secret = current_app.config.get(secret_key) or ""
     authorization = request.headers.get("Authorization", "")
     expected = f"Bearer {secret}"
     if not secret or not hmac.compare_digest(authorization, expected):
@@ -1256,8 +1271,17 @@ def payment_reminders_cron():
     db = get_db()
     settings = get_reminder_settings(db)
     today = local_today()
-    transfer_push_sent = send_transfer_window_notifications(db, today.year) if today.month == 2 else 0
-    birthday_push_sent = send_birthday_notifications(db, today)
+    transfer_push_sent = 0
+    birthday_push_sent = 0
+
+    if not batch_only:
+        transfer_push_sent = send_transfer_window_notifications(
+            db, today.year
+        ) if today.month == 2 else 0
+
+        birthday_push_sent = send_birthday_notifications(
+            db, today
+        )
     if not settings["enabled"]:
         return jsonify(ok=True, sent=0, transfer_push_sent=transfer_push_sent, birthday_push_sent=birthday_push_sent, reason="Lembretes desativados.")
     if today.day != settings["schedule_day"]:
@@ -1267,7 +1291,12 @@ def payment_reminders_cron():
         current_app.logger.error("Lembretes habilitados sem configuração SMTP completa.")
         return jsonify(error="Configuração de e-mail incompleta.", transfer_push_sent=transfer_push_sent, birthday_push_sent=birthday_push_sent), 503
     try:
-        result = dispatch_reminders(db, settings, sender, password, today)
+        result = dispatch_reminders(
+            db, settings, sender, password, today,
+            config=current_app.config,
+            limit=1,
+            email_only=batch_only,
+        )
     except StaticPixPolicyError:
         current_app.logger.warning("Cron bloqueado: política de dados financeiros indisponível.")
         return jsonify(error="Não foi possível validar com segurança o conteúdo dos lembretes."), 503

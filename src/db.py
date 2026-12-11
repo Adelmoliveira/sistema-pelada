@@ -903,6 +903,18 @@ CREATE TABLE IF NOT EXISTS reminder_settings (
     body_html TEXT DEFAULT '',
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS membership_reminder_claims (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    player_id INTEGER NOT NULL REFERENCES players(id),
+    period TEXT NOT NULL,
+    claim_token TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL CHECK (
+        status IN ('processing', 'sending', 'sent', 'failed', 'uncertain')
+    ),
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(player_id, period)
+);
 CREATE TABLE IF NOT EXISTS reminder_dispatches (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     player_id INTEGER NOT NULL REFERENCES players(id),

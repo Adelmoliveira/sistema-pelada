@@ -191,6 +191,7 @@ class StaticPixPolicyIntegrationTest(unittest.TestCase):
         with app.app_context():
             db = get_db()
             db.execute("DELETE FROM reminder_dispatches")
+            db.execute("DELETE FROM membership_reminder_claims")
             db.commit()
         cron_day = today.replace(day=min(today.day, 28))
         with patch("src.routes.finance.local_today", return_value=cron_day), patch(

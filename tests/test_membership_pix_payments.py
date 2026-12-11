@@ -910,3 +910,97 @@ def test_review_blocks_new_charge_after_release(db):
 
     other = reserve(db, ["2026-02"])
     assert other["id"] != charge["id"]
+
+
+def test_email_reuses_original_expiration(db):
+    from datetime import datetime, timedelta, timezone
+
+    charge = reserve(db, ["2026-01"], origin="app")
+
+    expires = (
+        datetime.now(timezone.utc) + timedelta(minutes=20)
+    ).isoformat()
+
+    with db:
+        db.execute(
+            """UPDATE membership_pix_charges
+               SET status='pending',
+                   qr_code='PIX_SIMULADO',
+                   expires_at=?
+               WHERE id=?""",
+            (expires, charge["id"]),
+        )
+
+    with patch(
+        "src.services.mercadopago.create_pix_order"
+    ) as api:
+        result = create_membership_pix_charge(
+            db, CONFIG, 1, ["2026-01"], TODAY,
+            origin="email",
+        )
+
+    api.assert_not_called()
+
+    assert result["id"] == charge["id"]
+    assert result["origin"] == "app"
+    assert result["expires_at"] == expires
+
+
+@pytest.mark.parametrize("origin,expected_options,expected_minutes", [
+    ("app", {}, 30),
+    ("email", {"expiration_time": "P7D"}, 10080),
+])
+def test_membership_expiration_by_origin(
+    db, origin, expected_options, expected_minutes
+):
+    from datetime import datetime, timedelta, timezone
+
+    provider = SimpleNamespace(
+        account_id=1,
+        access_token="TOKEN_SIMULADO",
+    )
+
+    def fake_order(token, reference, amount, key, email, **kwargs):
+        return {
+            "id": "ORDER-EXPIRATION",
+            "external_reference": reference,
+            "total_amount": "15.00",
+            "status": "action_required",
+            "transactions": {
+                "payments": [{
+                    "id": "PAY-EXPIRATION",
+                    "amount": "15.00",
+                    "payment_method": {
+                        "id": "pix",
+                        "qr_code": "PIX_SIMULADO",
+                    },
+                }]
+            },
+        }
+
+    before = datetime.now(timezone.utc)
+
+    with patch(
+        "src.services.payment_provider_accounts."
+        "PaymentProviderAccountService.from_config"
+    ) as resolver, patch(
+        "src.services.mercadopago.create_pix_order",
+        side_effect=fake_order,
+    ) as api:
+
+        resolver.return_value.bind_new_charge.return_value = provider
+
+        charge = create_membership_pix_charge(
+            db, CONFIG, 1, ["2026-01"], TODAY,
+            origin=origin,
+        )
+
+    after = datetime.now(timezone.utc)
+
+    assert charge["status"] == "pending"
+    assert api.call_args.kwargs == expected_options
+
+    expires = datetime.fromisoformat(charge["expires_at"])
+    duration = timedelta(minutes=expected_minutes)
+
+    assert before + duration <= expires <= after + duration

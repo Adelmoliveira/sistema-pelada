@@ -363,8 +363,22 @@ def create_membership_pix_charge(
             (charge_id,),
         )
 
+    email_charge = charge["origin"] == "email"
+
+    duration = (
+        timedelta(days=7)
+        if email_charge
+        else timedelta(minutes=30)
+    )
+
+    expiration_options = (
+        {"expiration_time": "P7D"}
+        if email_charge
+        else {}
+    )
+
     expires_at = (
-        datetime.now(timezone.utc) + timedelta(minutes=30)
+        datetime.now(timezone.utc) + duration
     ).isoformat()
 
     try:
@@ -374,6 +388,7 @@ def create_membership_pix_charge(
             charge["amount_cents"],
             charge["idempotency_key"],
             charge["payer_email"],
+            **expiration_options,
         )
 
         if order.get("external_reference") != charge["external_reference"]:

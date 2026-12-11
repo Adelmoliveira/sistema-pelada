@@ -65,6 +65,9 @@ app.config.update(
     GMAIL_SMTP_USER=os.environ.get("GMAIL_SMTP_USER"),
     GMAIL_APP_PASSWORD=os.environ.get("GMAIL_APP_PASSWORD"),
     CRON_SECRET=os.environ.get("CRON_SECRET"),
+    MEMBERSHIP_REMINDER_CRON_SECRET=os.environ.get(
+        "MEMBERSHIP_REMINDER_CRON_SECRET"
+    ),
     PURCHASE_MONITOR_SECRET=os.environ.get("PURCHASE_MONITOR_SECRET"),
     PIX_ABANDONMENT_NOT_BEFORE=os.environ.get("PIX_ABANDONMENT_NOT_BEFORE"),
     VAPID_PUBLIC_KEY=os.environ.get("VAPID_PUBLIC_KEY"),
