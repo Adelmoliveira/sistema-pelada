@@ -354,8 +354,6 @@ def dispatch_reminders(
     period = today.strftime("%Y-%m")
 
     for debtor in outstanding_players(db, today):
-        if limit is not None and attempted >= limit:
-            break
         if not debtor["email"]:
             if email_only:
                 result["without_email"] += 1
@@ -365,6 +363,11 @@ def dispatch_reminders(
                 send_player_push(db, debtor["id"], "Mensalidade pendente", f"Você possui uma pendência de mensalidade no valor de {money(debtor['amount_cents'])}.", "/notificacoes")
             result["without_email"] += 1
             continue
+        if limit is not None and attempted >= limit:
+            if email_only:
+                break
+            continue
+
         existing = db.execute(
             "SELECT status FROM reminder_dispatches WHERE player_id=? AND period=?",
             (debtor["id"], period),

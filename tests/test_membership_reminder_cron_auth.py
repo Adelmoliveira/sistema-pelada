@@ -102,3 +102,78 @@ def test_local_environment_removes_membership_secret():
     sanitize_local_environment(environ)
 
     assert environ == {"APP_ENV": "local"}
+
+
+@pytest.mark.parametrize(
+    "pix_enabled,external_enabled,batch,expected_limit,should_dispatch",
+    [
+        (False, True, False, None, True),
+        (True, True, False, 1, True),
+        (True, True, True, 1, True),
+        (False, True, True, None, False),
+        (True, False, False, None, True),
+        (True, False, True, None, False),
+    ],
+)
+def test_reminder_cron_dispatch_mode(
+    cron_app, pix_enabled, external_enabled,
+    batch, expected_limit, should_dispatch,
+):
+    from datetime import date
+
+    cron_app.config.update(
+        MEMBERSHIP_PIX_ENABLED=pix_enabled,
+        EXTERNAL_PAYMENTS_ENABLED=external_enabled,
+    )
+
+    query = "?batch=1" if batch else ""
+    secret = (
+        "membership-test-secret"
+        if batch else "general-test-secret"
+    )
+
+    with patch(
+        "src.routes.finance.get_db"
+    ), patch(
+        "src.routes.finance.get_reminder_settings",
+        return_value={"enabled": True, "schedule_day": 11},
+    ), patch(
+        "src.routes.finance.local_today",
+        return_value=date(2026, 12, 11),
+    ), patch(
+        "src.routes.finance.smtp_configuration",
+        return_value=("test@example.com", "test-password"),
+    ), patch(
+        "src.routes.finance.send_birthday_notifications",
+        return_value=0,
+    ) as birthdays, patch(
+        "src.routes.finance.send_transfer_window_notifications",
+        return_value=0,
+    ), patch(
+        "src.routes.finance.dispatch_reminders",
+        return_value={
+            "sent": 1,
+            "failed": 0,
+            "skipped": 0,
+            "without_email": 0,
+        },
+    ) as dispatch:
+        response = cron_app.test_client().get(
+            "/cron/payment-reminders" + query,
+            headers={"Authorization": f"Bearer {secret}"},
+        )
+
+    assert response.status_code == 200
+
+    if should_dispatch:
+        dispatch.assert_called_once()
+        assert dispatch.call_args.kwargs["limit"] == expected_limit
+        assert dispatch.call_args.kwargs["email_only"] == batch
+    else:
+        dispatch.assert_not_called()
+        assert response.get_json()["sent"] == 0
+
+    if batch:
+        birthdays.assert_not_called()
+    else:
+        birthdays.assert_called_once()

@@ -1268,6 +1268,17 @@ def payment_reminders_cron():
     if not current_app.config.get("CRON_ENABLED", True):
         return jsonify(error="Cron de lembretes indisponível na homologação."), 403
 
+    pix_enabled = (
+        current_app.config.get("MEMBERSHIP_PIX_ENABLED") is True
+        and current_app.config.get("EXTERNAL_PAYMENTS_ENABLED") is True
+    )
+
+    if batch_only and not pix_enabled:
+        return jsonify(
+            ok=True, sent=0,
+            reason="Pix de mensalidades desativado."
+        )
+
     db = get_db()
     settings = get_reminder_settings(db)
     today = local_today()
@@ -1294,7 +1305,7 @@ def payment_reminders_cron():
         result = dispatch_reminders(
             db, settings, sender, password, today,
             config=current_app.config,
-            limit=1,
+            limit=1 if pix_enabled else None,
             email_only=batch_only,
         )
     except StaticPixPolicyError:
