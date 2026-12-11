@@ -272,6 +272,26 @@ def load_user_and_protect_routes():
             g.user = read_user_from_session(user_id)
             if not g.user:
                 session.clear()
+            else:
+                from src.services.user_profiles import assigned_profiles
+                profiles = assigned_profiles(get_db(), user_id)
+                # Read-only compatibility for accounts inserted by legacy code.
+                # The versioned migration backfills every production account.
+                if not profiles:
+                    profiles = [g.user["role"]]
+                active_role = session.get("active_role")
+                if active_role not in profiles:
+                    active_role = g.user["role"] if g.user["role"] in profiles else (profiles[0] if profiles else None)
+                    if active_role:
+                        session["active_role"] = active_role
+                if not active_role:
+                    session.clear()
+                    g.user = None
+                else:
+                    loaded = dict(g.user)
+                    loaded["role"] = active_role
+                    loaded["profiles"] = profiles
+                    g.user = loaded
         except Exception as exc:
             return database_unavailable(exc, "carregar usuário da sessão")
 

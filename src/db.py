@@ -19,6 +19,13 @@ CREATE TABLE IF NOT EXISTS users (
     active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS user_profiles (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    profile TEXT NOT NULL CHECK(profile IN ('manager','staff','client','infra','maintenance','display','football_manager')),
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY(user_id,profile)
+);
+CREATE INDEX IF NOT EXISTS idx_user_profiles_profile ON user_profiles(profile,user_id);
 CREATE TABLE IF NOT EXISTS user_permissions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -1699,6 +1706,9 @@ def init_sqlite(wrapper):
     migrate_credit_payment_method(conn)
     migrate_sale_delivery_operations(conn)
     conn.executescript(SCHEMA)
+    conn.execute(
+        "INSERT OR IGNORE INTO user_profiles(user_id,profile) SELECT id,role FROM users"
+    )
     from src.item_cancellation_schema import schema_sql as cancellation_schema_sql
     conn.executescript(cancellation_schema_sql().replace("CREATE VIEW ", "CREATE VIEW IF NOT EXISTS "))
     from src.purchase_observation_schema import schema_sql

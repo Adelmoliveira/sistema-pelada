@@ -16,6 +16,7 @@ from src.services.payment_provider_accounts import (
     PaymentProviderAccountService,
 )
 from src.utils import local_today, service_medals
+from src.services.user_profiles import VALID_PROFILES, assigned_profiles, replace_profiles
 
 bp = Blueprint("auth", __name__)
 
@@ -213,6 +214,8 @@ def login():
             _revoke_manager_session()
             session.clear()
             session["user_id"] = user["id"]
+            profiles = assigned_profiles(db, user["id"]) or [user["role"]]
+            session["active_role"] = user["role"] if user["role"] in profiles else profiles[0]
             session.permanent = user["role"] == "client" and request.form.get("remember_device") == "1"
             return redirect(
                 safe_next_url(request.form.get("next")) or _client_home_redirect(db, user),
@@ -390,6 +393,21 @@ def logout():
     response=redirect(url_for("auth.login"), code=303)
     response.delete_cookie(DEVICE_COOKIE,httponly=True,samesite="Lax")
     return response
+
+
+@bp.post("/perfil/alternar")
+def switch_profile():
+    if not g.user:
+        return redirect(url_for("auth.login"))
+    requested = request.form.get("profile", "").strip()
+    profiles = assigned_profiles(get_db(), g.user["id"])
+    if requested not in profiles:
+        abort(403)
+    session["active_role"] = requested
+    active_user = dict(g.user)
+    active_user["role"] = requested
+    destination = _client_home_redirect(get_db(), active_user) if requested == "client" else url_for(home_endpoint(requested))
+    return redirect(destination, code=303)
 
 
 @bp.get("/notifications/push/public-key")
@@ -1086,17 +1104,24 @@ def users():
         try:
             username = request.form["username"].strip()
             password = request.form.get("password", "")
-            role = request.form["role"]
-            passwordless = role in ("maintenance", "display") or (role == "client" and request.form.get("passwordless") == "1")
+            profiles = request.form.getlist("profiles") or request.form.getlist("role")
+            role = profiles[0] if profiles else ""
+            passwordless_profiles = set(profiles).issubset({"client", "maintenance", "display"})
+            passwordless = passwordless_profiles and (
+                role in ("maintenance", "display")
+                or (role == "client" and request.form.get("passwordless") == "1")
+            )
             if len(username) < 3:
                 raise ValueError("O usuário deve ter ao menos 3 caracteres.")
-            if role not in ("manager", "staff", "client", "infra", "maintenance", "display", "football_manager"):
+            if not profiles or any(item not in VALID_PROFILES for item in profiles):
                 raise ValueError("Perfil inválido.")
             if not passwordless and len(password) < 8:
                 raise ValueError("A senha deve ter ao menos 8 caracteres.")
             password_hash = make_password_hash(password if not passwordless else os.urandom(32).hex())
-            db.execute("INSERT INTO users(username,name,password_hash,role,password_required) VALUES(?,?,?,?,?)", (
+            cursor = db.execute("INSERT INTO users(username,name,password_hash,role,password_required) VALUES(?,?,?,?,?)", (
                 username, request.form["name"].strip(), password_hash, role, 0 if passwordless else 1))
+            user_id = cursor.lastrowid
+            replace_profiles(db, user_id, profiles)
             db.commit()
             flash("Usuário criado.", "success")
         except ValueError as exc:
@@ -1119,7 +1144,8 @@ def users():
            LEFT JOIN players p ON p.id=u.player_id
            ORDER BY u.active DESC, display_name"""
     ).fetchall()
-    return render_template("users.html", users=rows)
+    profile_map = {row["id"]: assigned_profiles(db, row["id"], active_user_only=False) for row in rows}
+    return render_template("users.html", users=rows, profile_map=profile_map, available_profiles=VALID_PROFILES)
 
 @bp.post("/users/<int:user_id>/password")
 @roles_allowed("manager")
@@ -1129,7 +1155,9 @@ def reset_user_password(user_id):
     password = request.form.get("new_password", "")
     if not target:
         flash("Usuário não encontrado.", "warning")
-    elif target["role"] not in ("manager", "staff", "client", "infra", "football_manager"):
+    elif not set(assigned_profiles(db, user_id, active_user_only=False)).intersection(
+        {"manager", "staff", "client", "infra", "football_manager"}
+    ):
         flash("Este usuário não utiliza senha redefinível.", "danger")
     elif len(password) < 8:
         flash("A nova senha deve ter ao menos 8 caracteres.", "danger")
@@ -1154,7 +1182,11 @@ def edit_user(user_id):
     username = request.form.get("username", "").strip()
     # Keep compatibility with an already-open edit form from before the role
     # selector was added.
-    role = request.form.get("role", target["role"] if target else "").strip()
+    profiles = request.form.getlist("profiles")
+    if not profiles and target and "role" in request.form:
+        profiles = [request.form.get("role", "").strip()]
+    elif not profiles and target and "profiles_form" not in request.form:
+        profiles = assigned_profiles(db, user_id, active_user_only=False) or [target["role"]]
     valid_roles = ("manager", "staff", "client", "infra", "maintenance", "display", "football_manager")
     if not target:
         flash("Usuário não encontrado.", "warning")
@@ -1162,19 +1194,29 @@ def edit_user(user_id):
         flash("Informe o nome do usuário.", "danger")
     elif len(username) < 3:
         flash("O usuário deve ter ao menos 3 caracteres.", "danger")
-    elif role not in valid_roles:
+    elif not profiles or any(role not in valid_roles for role in profiles):
         flash("Perfil inválido.", "danger")
-    elif user_id == g.user["id"] and role != target["role"]:
-        flash("Não é possível alterar o próprio perfil durante a sessão.", "danger")
+    elif user_id == g.user["id"] and g.user["role"] not in profiles:
+        flash("Não é possível remover o perfil ativo durante a sessão.", "danger")
     else:
         try:
-            # Maintenance and display accounts are intentionally passwordless.
-            # Changing another account's profile must also keep that invariant.
-            password_required = 0 if role in ("maintenance", "display") else int(target["password_required"] or 0)
-            db.execute("UPDATE users SET name=?,username=?,role=?,password_required=? WHERE id=?",
-                       (name, username, role, password_required, user_id))
+            protected = bool(set(profiles).intersection({"manager", "staff", "infra", "football_manager"}))
+            new_password = request.form.get("new_password", "")
+            if protected and not target["password_required"] and len(new_password) < 8:
+                raise ValueError("Defina uma senha de ao menos 8 caracteres para atribuir este perfil.")
+            password_required = 0 if set(profiles).issubset({"maintenance", "display"}) else int(target["password_required"] or protected)
+            if protected and not target["password_required"]:
+                db.execute("UPDATE users SET name=?,username=?,password_required=1,password_hash=? WHERE id=?",
+                           (name, username, make_password_hash(new_password), user_id))
+            else:
+                db.execute("UPDATE users SET name=?,username=?,password_required=? WHERE id=?",
+                           (name, username, password_required, user_id))
+            replace_profiles(db, user_id, profiles)
             db.commit()
             flash("Usuário e perfil atualizados.", "success")
+        except ValueError as exc:
+            db.rollback()
+            flash(str(exc), "danger")
         except Exception as exc:
             db.rollback()
             current_app.logger.error(f"Erro ao editar usuário {user_id}: {exc}")

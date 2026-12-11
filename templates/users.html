@@ -12,16 +12,10 @@
                     <input name="name" class="form-control mb-3" required>
                     <label class="form-label">Usuário</label>
                     <input name="username" class="form-control mb-3" minlength="3" required>
-                    <label class="form-label">Perfil</label>
-                    <select name="role" id="new-role" class="form-select mb-3">
-                        <option value="client">Cliente — somente compra rápida</option>
-                        <option value="infra">Infra — somente Materiais e Relação de Carga</option>
-                        <option value="maintenance">Manutenção — somente novo chamado, sem senha</option>
-                        <option value="display">Painel — exibição de pedidos e aniversariantes</option>
-                        <option value="football_manager">Gestor da Súmula — somente o módulo Súmula</option>
-                        <option value="staff">Staff — sem peladeiros e relatórios</option>
-                        <option value="manager">Gerente — acesso completo</option>
-                    </select>
+                    <fieldset class="mb-3"><legend class="form-label">Perfis</legend>
+                    {% for value,label in [('client','Peladeiro/Cliente'),('football_manager','Gestor de Súmulas'),('infra','Infra'),('maintenance','Manutenção'),('display','Painel'),('staff','Staff'),('manager','Gerente')] %}
+                    <div class="form-check"><input class="form-check-input new-profile" type="checkbox" name="profiles" value="{{value}}" id="new-profile-{{value}}" {{'checked' if value=='client'}}><label class="form-check-label" for="new-profile-{{value}}">{{label}}</label></div>
+                    {% endfor %}</fieldset>
                     <div id="passwordless-box" class="form-check mb-3">
                         <input type="checkbox" name="passwordless" value="1" id="passwordless" class="form-check-input">
                         <label for="passwordless" class="form-check-label">Permitir entrada sem senha</label>
@@ -53,7 +47,7 @@
                             <td>{{u.display_name}}</td>
                             <td>{{u.username}}</td>
                             <td>
-                                {{labels[u.role]}}<br>
+                                {% for profile in profile_map[u.id] %}<span class="badge text-bg-primary me-1">{{labels[profile]}}</span>{% endfor %}<br>
                                 <span class="badge {{'bg-success' if u.active else 'bg-secondary'}}">{{'Ativo' if u.active else 'Inativo'}}</span>
                                 {% if u.role in ['client','maintenance','display'] %}
                                 <span class="badge {{'bg-warning text-dark' if not u.password_required else 'bg-primary'}}">{{'Sem senha' if not u.password_required else 'Com senha'}}</span>
@@ -61,7 +55,7 @@
                             </td>
                             <td>
                                 <div class="d-flex flex-wrap gap-2">
-                                    <button type="button" class="btn btn-sm btn-outline-success edit-user" data-bs-toggle="modal" data-bs-target="#edit-user-modal" data-id="{{u.id}}" data-name="{{u.name|e}}" data-username="{{u.username|e}}" data-role="{{u.role}}">Editar</button>
+                                    <button type="button" class="btn btn-sm btn-outline-success edit-user" data-bs-toggle="modal" data-bs-target="#edit-user-modal" data-id="{{u.id}}" data-name="{{u.name|e}}" data-username="{{u.username|e}}" data-profiles="{{profile_map[u.id]|join(',')}}">Editar</button>
                                     {% if u.role in ['manager','staff','infra','football_manager'] or (u.role == 'client' and u.password_required) %}
                                     <form method="post" action="{{url_for('auth.reset_user_password',user_id=u.id)}}" class="d-flex gap-1">
                                         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
@@ -98,20 +92,13 @@
     <div class="modal-dialog modal-dialog-centered"><div class="modal-content">
         <form method="post" id="edit-user-form">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
+            <input type="hidden" name="profiles_form" value="1"/>
             <div class="modal-header"><h2 class="modal-title h5">Editar usuário</h2><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div>
             <div class="modal-body">
                 <label class="form-label">Nome exibido</label><input name="name" id="edit-name" class="form-control mb-3" required>
                 <label class="form-label">Usuário de acesso</label><input name="username" id="edit-username" class="form-control" minlength="3" required>
-                <label class="form-label mt-3">Perfil de acesso</label>
-                <select name="role" id="edit-role" class="form-select">
-                    <option value="client">Peladeiro — somente compra rápida</option>
-                    <option value="infra">Infra — somente Materiais e Relação de Carga</option>
-                    <option value="maintenance">Manutenção — somente novo chamado, sem senha</option>
-                    <option value="display">Painel — exibição de pedidos e aniversariantes</option>
-                    <option value="football_manager">Gestor da Súmula — somente o módulo Súmula</option>
-                    <option value="staff">Staff — sem peladeiros e relatórios</option>
-                    <option value="manager">Gerente — acesso completo</option>
-                </select>
+                <fieldset class="mt-3"><legend class="form-label">Perfis de acesso</legend>{% for value,label in [('client','Peladeiro/Cliente'),('football_manager','Gestor de Súmulas'),('infra','Infra'),('maintenance','Manutenção'),('display','Painel'),('staff','Staff'),('manager','Gerente')] %}<div class="form-check"><input class="form-check-input edit-profile" type="checkbox" name="profiles" value="{{value}}" id="edit-profile-{{value}}"><label class="form-check-label" for="edit-profile-{{value}}">{{label}}</label></div>{% endfor %}</fieldset>
+                <label class="form-label mt-3" for="edit-new-password">Nova senha, se o acesso atual for sem senha</label><input type="password" name="new_password" id="edit-new-password" class="form-control" minlength="8" autocomplete="new-password">
                 <div class="form-text">Ao escolher Manutenção ou Painel, o acesso sem senha é aplicado automaticamente. A senha atual é preservada nos demais perfis.</div>
             </div>
             <div class="modal-footer"><button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancelar</button><button class="btn btn-success">Salvar alterações</button></div>
@@ -122,7 +109,7 @@
 
 {% block scripts %}
 <script>
-    const role = document.querySelector('#new-role');
+    const role = {get value(){return document.querySelector('.new-profile:checked')?.value || ''},addEventListener(){document.querySelectorAll('.new-profile').forEach(item=>item.addEventListener('change',accessMode))}};
     const box = document.querySelector('#passwordless-box');
     const check = document.querySelector('#passwordless');
     const password = document.querySelector('#new-password');
@@ -144,7 +131,8 @@
         document.querySelector('#edit-user-form').action={{ url_for('auth.edit_user',user_id=0)|tojson }}.replace('/0/','/'+button.dataset.id+'/');
         document.querySelector('#edit-name').value=button.dataset.name;
         document.querySelector('#edit-username').value=button.dataset.username;
-        document.querySelector('#edit-role').value=button.dataset.role;
+        const selected=new Set(button.dataset.profiles.split(','));
+        document.querySelectorAll('.edit-profile').forEach(item=>item.checked=selected.has(item.value));
     }));
 </script>
 {% endblock %}

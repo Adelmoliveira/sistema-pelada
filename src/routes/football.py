@@ -546,11 +546,6 @@ def _position_distribution(db):
 @bp.get("")
 @roles_allowed("manager", "football_manager")
 def dashboard():
-    # O Gestor da Súmula deve permanecer restrito ao módulo de súmulas.
-    # Se acessar a raiz antiga (/futebol), encaminhe-o para a listagem em vez
-    # de exibir um erro de permissão (por exemplo, ao voltar pelo navegador).
-    if g.user["role"] == "football_manager":
-        return redirect(url_for("football.sumulas"))
     db = get_db()
     today = local_today()
     month_start = today.replace(day=1)
@@ -610,7 +605,7 @@ def dashboard():
 
 
 @bp.get("/gestao/posicoes")
-@roles_allowed("manager")
+@roles_allowed("manager", "football_manager")
 def position_distribution():
     db = get_db()
     position_summary, eligible_total, positioned_total = _position_distribution(db)
@@ -618,7 +613,7 @@ def position_distribution():
 
 
 @bp.get("/gestao/tempo-futebol")
-@roles_allowed("manager")
+@roles_allowed("manager", "football_manager")
 def tenure_report():
     """Lista os peladeiros pelo tempo desde a apresentação no grupo."""
     db = get_db()
@@ -667,7 +662,7 @@ def tenure_report():
 
 
 @bp.get("/estatisticas")
-@roles_allowed("manager")
+@roles_allowed("manager", "football_manager")
 def statistics():
     db = get_db()
     year = request.args.get("year", "").strip()
@@ -784,7 +779,7 @@ def statistics():
 
 
 @bp.get("/frequencia")
-@roles_allowed("manager")
+@roles_allowed("manager", "football_manager")
 def attendance():
     db = get_db()
     total_sumulas = int(db.execute(
@@ -915,11 +910,11 @@ def mathematician():
 
 
 @bp.route("/transferencia", methods=["GET", "POST"])
-@roles_allowed("client", "manager")
+@roles_allowed("client", "manager", "football_manager")
 def transfer_window():
     db = get_db()
     window = _transfer_window(db=db)
-    is_manager = g.user["role"] == "manager"
+    is_manager = g.user["role"] in ("manager", "football_manager")
     if request.method == "POST":
         if not is_manager:
             if not window["is_open"]:
@@ -1033,7 +1028,7 @@ def transfer_window():
 
 
 @bp.route("/notificacoes", methods=["GET", "POST"])
-@roles_allowed("manager", "client")
+@roles_allowed("manager", "client", "football_manager")
 def notifications():
     if g.user["role"] == "client":
         return redirect(url_for("auth.notifications_inbox"))
